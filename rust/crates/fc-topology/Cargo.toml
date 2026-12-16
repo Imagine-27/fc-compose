@@ -6,3 +6,6 @@ license = "Apache-2.0"
 description = "no_std, forbid(unsafe_code) Zero-YAML AWS Firecracker acyclic DAG topology invariants"
 
 [dependencies]
+
+[lints]
+workspace = true

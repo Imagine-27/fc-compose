@@ -6,3 +6,6 @@ license = "Apache-2.0"
 description = "no_std, forbid(unsafe_code) AWS Firecracker microVM lifecycle & kernel header invariants"
 
 [dependencies]
+
+[lints]
+workspace = true
