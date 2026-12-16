@@ -1,4 +1,4 @@
 build/
-fc-compose
+/fc-compose
 *.out
 .DS_Store

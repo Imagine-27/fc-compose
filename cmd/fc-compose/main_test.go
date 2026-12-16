@@ -1,0 +1,67 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func makeFakeKernels(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	arm := make([]byte, 128)
+	copy(arm[56:60], []byte{'A', 'R', 'M', 0x64})
+	if err := os.WriteFile(filepath.Join(dir, "sgyal-os-arm64.Image"), arm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestCLI(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run(nil, &out, &errBuf); code != 2 {
+		t.Fatalf("expected 2, got %d", code)
+	}
+	if code := run([]string{"unknown"}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected 2, got %d", code)
+	}
+	if code := run([]string{"plan", "-badflag"}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected 2, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"plan"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Zero-YAML MicroVM Compose DAG") {
+		t.Fatalf("plan failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := run([]string{"plan", "-json"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"microvm-kernel"`) {
+		t.Fatalf("plan -json failed (%d): %s", code, out.String())
+	}
+
+	kdir := makeFakeKernels(t)
+	bdir := filepath.Join(t.TempDir(), "fc")
+	out.Reset()
+	if code := run([]string{"prepare", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"zero_cloud": true`) {
+		t.Fatalf("prepare failed (%d): %s", code, errBuf.String())
+	}
+	out.Reset()
+	if code := run([]string{"status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "http://127.0.0.1:8080/") {
+		t.Fatalf("status failed (%d): %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"status", "-json", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"stopped"`) {
+		t.Fatalf("status -json failed (%d): %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"down", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 {
+		t.Fatalf("down failed (%d)", code)
+	}
+	out.Reset()
+	if code := run([]string{"logs", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 {
+		t.Fatalf("logs failed (%d)", code)
+	}
+	if code := run([]string{"prepare", "-kernel-dir", t.TempDir(), "-build-dir", bdir}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected 1 on missing kernel, got %d", code)
+	}
+}

@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/jgrant27/fc-compose/pkg/fccompose"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func printRuntimeSummary(w io.Writer, st fccompose.RuntimeState) {
+	ep := st.Endpoints
+	if ep.KernelURL == "" {
+		ep = fccompose.DefaultEndpoints(st.LogPath)
+	}
+	fmt.Fprintf(w, "\n=== fc-compose · Zero-YAML Firecracker MicroVM Stack ===\n")
+	fmt.Fprintf(w, "State          : %s (runtime=%s arch=%s pid=%d zero_cloud=%v)\n", st.StateName, st.Runtime, st.Arch, st.PID, st.ZeroCloud)
+	fmt.Fprintf(w, "Web App        : %s\n", ep.WebAppURL)
+	fmt.Fprintf(w, "Admin Console  : %s\n", ep.AdminConsoleURL)
+	fmt.Fprintf(w, "API            : %s (health: %s)\n", ep.APIURL, ep.APIHealthURL)
+	fmt.Fprintf(w, "Notary         : %s\n", ep.NotaryURL)
+	fmt.Fprintf(w, "Edge Gateway   : %s\n", ep.EdgeGatewayURL)
+	fmt.Fprintf(w, "Explorer       : %s\n", ep.ExplorerURL)
+	fmt.Fprintf(w, "MicroVM Kernel : %s\n", ep.KernelURL)
+	fmt.Fprintf(w, "Postgres DSN   : %s\n", ep.PostgresDSN)
+	fmt.Fprintf(w, "Serial Logs    : make logs  (%s)\n", ep.LogFile)
+	fmt.Fprintf(w, "Stop Stack     : make down\n\n")
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: fc-compose <plan|prepare|up|down|status|logs|smoke> [flags]")
+		return 2
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("fc-compose "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	cwd, _ := os.Getwd()
+	def := fccompose.DefaultConfig(cwd)
+	kernelDir := fs.String("kernel-dir", def.KernelDir, "Directory containing Firecracker ARM64 Image / amd64 PVH ELF")
+	buildDir := fs.String("build-dir", def.BuildDir, "Build/state output directory")
+	arch := fs.String("arch", string(def.Arch), "Target architecture: arm64 or amd64")
+	vcpu := fs.Int64("vcpu", def.VCPU, "MicroVM vCPU count (1..8)")
+	memMiB := fs.Int64("mem-mib", def.MemMiB, "MicroVM RAM in MiB (128..4096)")
+	pgMode := fs.String("pg-mode", def.PostgresDataMode, "Postgres volume mode: persistent or ephemeral")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+
+	cfg := def
+	cfg.KernelDir = *kernelDir
+	cfg.BuildDir = *buildDir
+	cfg.Arch = fccompose.Arch(*arch)
+	cfg.VCPU = *vcpu
+	cfg.MemMiB = *memMiB
+	cfg.PostgresDataMode = *pgMode
+	cfg.VsockPath = filepath.Join(os.TempDir(), fmt.Sprintf("fc-compose-%s.vsock", cfg.Arch))
+
+	orch := fccompose.NewOrchestrator(cfg)
+	var (
+		res any
+		err error
+	)
+	switch sub {
+	case "plan":
+		specs := fccompose.DefaultTopology()
+		err = fccompose.ValidateTopology(specs)
+		if err == nil {
+			if !*asJSON {
+				fmt.Fprint(stdout, fccompose.FormatBootPlan(specs))
+				return 0
+			}
+			res = specs
+		}
+	case "prepare":
+		res, err = fccompose.PrepareManifest(cfg)
+	case "up":
+		res, err = orch.Up()
+	case "down":
+		res, err = orch.Down()
+	case "status":
+		res, err = orch.Status()
+	case "logs":
+		var logs string
+		logs, err = orch.Logs()
+		if err == nil {
+			fmt.Fprint(stdout, logs)
+			return 0
+		}
+	case "smoke":
+		res, err = orch.Smoke(context.Background())
+	default:
+		fmt.Fprintf(stderr, "fc-compose: unknown subcommand %q\n", sub)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "fc-compose %s: %v\n", sub, err)
+		return 1
+	}
+	if !*asJSON {
+		if st, ok := res.(fccompose.RuntimeState); ok {
+			printRuntimeSummary(stdout, st)
+			return 0
+		}
+	}
+	raw, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Fprintln(stdout, string(raw))
+	return 0
+}
