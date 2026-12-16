@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  go:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,3 +16,11 @@ jobs:
       - run: go vet ./...
       - run: go test -count=1 -race -cover ./...
       - run: go run ./cmd/fc-compose plan
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path rust/Cargo.toml --workspace
+      - run: cargo run --manifest-path rust/Cargo.toml -- plan

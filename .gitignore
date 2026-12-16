@@ -1,4 +1,5 @@
 build/
+rust/target/
 /fc-compose
 *.out
 .DS_Store

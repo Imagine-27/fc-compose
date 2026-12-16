@@ -1,8 +1,8 @@
 # fc-compose
 
-**Zero-YAML MicroVM Compose for AWS Firecracker — Pure Go, Zero External Dependencies, Mathematically Acyclic Boot & Teardown DAG.**
+**Zero-YAML MicroVM Compose for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, Mathematically Acyclic Boot & Teardown DAG.**
 
-> **Zero extra toolchain required:** Build, test, and run with **standard Go only** (`go >= 1.24`, zero third-party Go modules, zero Docker, zero Kubernetes, zero YAML).
+> **Zero third-party dependencies in either language:** Use the **Rust workspace** (`rust/`, zero external Cargo crates, `#[cfg(kani)]` AWS Kani proof harnesses) **or** the **pure Go CLI** (`go >= 1.24`, zero external Go modules) — both share the exact same verified invariants. Zero Docker, zero Kubernetes, zero YAML.
 
 AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orchestration normally forces teams into Kubernetes, `containerd`, or fragile whitespace-sensitive YAML files.
 

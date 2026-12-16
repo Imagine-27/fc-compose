@@ -6,9 +6,13 @@ KERNEL_DIR ?= $(HOME)/sgyal-os/build/firecracker
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
 
-test: ## Run unit & race tests with coverage report (>= 90%)
+test: ## Run Go + Rust tests (zero external dependencies)
 	@go vet ./...
 	@go test -count=1 -race -cover ./...
+	@cargo test --manifest-path rust/Cargo.toml --workspace
+
+rust-plan: ## Print the Zero-YAML DAG using the native Rust crate (#![forbid(unsafe_code)])
+	@cargo run --manifest-path rust/Cargo.toml -- plan
 
 init: ## Initialize a local zero-YAML fc-compose workspace
 	@go run ./cmd/fc-compose init

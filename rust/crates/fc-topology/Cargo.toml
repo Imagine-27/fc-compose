@@ -1,0 +1,8 @@
+[package]
+name = "fc-topology"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "no_std, forbid(unsafe_code) Zero-YAML AWS Firecracker acyclic DAG topology invariants"
+
+[dependencies]
