@@ -78,3 +78,5 @@ The core lifecycle and DAG invariants (`pkg/fccompose/lifecycle.go` and `pkg/fcc
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+Built by Justin Grant (Seattle Amazon.com & AWS EC2 alumni).
