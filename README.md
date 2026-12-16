@@ -19,17 +19,18 @@ AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orche
 ## Quickstart
 
 ```bash
-# 1. Print the verified 5-layer boot & reverse teardown DAG (zero YAML)
+# 1. Initialize a clean zero-YAML workspace & inspect the verified 5-layer DAG
+make init
 make plan
 
 # 2. Verify Firecracker kernel binary headers (ARM64 ARM\x64 or amd64 Xen PVH) + SHA-256 manifest
 make prepare KERNEL_DIR=/path/to/firecracker-kernels
 
-# 3. Boot, inspect clickable local URLs, tail serial logs, and cleanly tear down
+# 3. Single-VM or full multi-microVM topological cluster boot (layer health gates + reverse-DAG teardown)
 make up KERNEL_DIR=/path/to/firecracker-kernels
-make status
-make logs
-make down
+make cluster-up KERNEL_DIR=/path/to/firecracker-kernels
+make cluster-status
+make cluster-down
 
 # 4. Run full race-detector test suite (pure Go stdlib)
 make test

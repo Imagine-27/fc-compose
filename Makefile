@@ -1,7 +1,7 @@
 ARCH ?= arm64
 KERNEL_DIR ?= $(HOME)/sgyal-os/build/firecracker
 
-.PHONY: build test plan prepare up down status logs smoke
+.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status
 
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
@@ -9,6 +9,9 @@ build: ## Build fc-compose binary
 test: ## Run unit & race tests with coverage report (>= 90%)
 	@go vet ./...
 	@go test -count=1 -race -cover ./...
+
+init: ## Initialize a local zero-YAML fc-compose workspace
+	@go run ./cmd/fc-compose init
 
 plan: ## Print the Zero-YAML OCaml-verified MicroVM Compose DAG
 	@go run ./cmd/fc-compose plan
@@ -30,3 +33,12 @@ logs: ## Print microVM serial console logs
 
 smoke: ## Run live Firecracker kernel boot & zero-cloud smoke check
 	@go run ./cmd/fc-compose smoke -kernel-dir "$(KERNEL_DIR)" -arch "$(ARCH)"
+
+cluster-up: ## Boot multi-microVM Firecracker cluster layer-by-layer with health gates
+	@go run ./cmd/fc-compose cluster-up -kernel-dir "$(KERNEL_DIR)" -arch "$(ARCH)"
+
+cluster-down: ## Tear down multi-microVM cluster in exact reverse DAG order
+	@go run ./cmd/fc-compose cluster-down -kernel-dir "$(KERNEL_DIR)" -arch "$(ARCH)"
+
+cluster-status: ## Show live multi-microVM cluster status across all layers
+	@go run ./cmd/fc-compose cluster-status -kernel-dir "$(KERNEL_DIR)" -arch "$(ARCH)"

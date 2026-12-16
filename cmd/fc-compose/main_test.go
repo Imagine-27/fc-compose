@@ -61,6 +61,23 @@ func TestCLI(t *testing.T) {
 	if code := run([]string{"logs", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 {
 		t.Fatalf("logs failed (%d)", code)
 	}
+	out.Reset()
+	if code := run([]string{"cluster-status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Multi-MicroVM Cluster") {
+		t.Fatalf("cluster-status failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := run([]string{"cluster-down", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 {
+		t.Fatalf("cluster-down failed (%d): %s", code, errBuf.String())
+	}
+	origWD, _ := os.Getwd()
+	tmpWD := t.TempDir()
+	_ = os.Chdir(tmpWD)
+	out.Reset()
+	codeInit := run([]string{"init"}, &out, &errBuf)
+	_ = os.Chdir(origWD)
+	if codeInit != 0 || !strings.Contains(out.String(), `"initialized"`) {
+		t.Fatalf("init failed (%d): %s %s", codeInit, out.String(), errBuf.String())
+	}
 	if code := run([]string{"prepare", "-kernel-dir", t.TempDir(), "-build-dir", bdir}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected 1 on missing kernel, got %d", code)
 	}

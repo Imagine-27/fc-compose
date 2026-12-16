@@ -35,9 +35,17 @@ func printRuntimeSummary(w io.Writer, st fccompose.RuntimeState) {
 	fmt.Fprintf(w, "Stop Stack     : make down\n\n")
 }
 
+func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
+	fmt.Fprintf(w, "\n=== fc-compose v0.2 Multi-MicroVM Cluster (%s · %s · zero_cloud=%v) ===\n", st.Runtime, st.Arch, st.ZeroCloud)
+	for _, n := range st.Nodes {
+		fmt.Fprintf(w, "  [L%d] %-16s  state=%-8s  cid=%d  pid=%-6d  healthy=%-5v  %s\n", n.Layer, n.Name, n.StateName, n.GuestCID, n.PID, n.Healthy, n.URL)
+	}
+	fmt.Fprintf(w, "\n")
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: fc-compose <plan|prepare|up|down|status|logs|smoke> [flags]")
+		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -67,11 +75,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cfg.VsockPath = filepath.Join(os.TempDir(), fmt.Sprintf("fc-compose-%s.vsock", cfg.Arch))
 
 	orch := fccompose.NewOrchestrator(cfg)
+	cluster := fccompose.NewClusterOrchestrator(cfg)
 	var (
 		res any
 		err error
 	)
 	switch sub {
+	case "init":
+		var guide string
+		guide, err = fccompose.InitWorkspace(cwd)
+		if err == nil {
+			res = map[string]string{"quickstart": guide, "status": "initialized"}
+		}
 	case "plan":
 		specs := fccompose.DefaultTopology()
 		err = fccompose.ValidateTopology(specs)
@@ -99,6 +114,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	case "smoke":
 		res, err = orch.Smoke(context.Background())
+	case "cluster-up":
+		res, err = cluster.ClusterUp(context.Background(), fccompose.DefaultTopology())
+	case "cluster-down":
+		res, err = cluster.ClusterDown()
+	case "cluster-status":
+		res, err = cluster.ClusterStatus()
 	default:
 		fmt.Fprintf(stderr, "fc-compose: unknown subcommand %q\n", sub)
 		return 2
@@ -110,6 +131,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*asJSON {
 		if st, ok := res.(fccompose.RuntimeState); ok {
 			printRuntimeSummary(stdout, st)
+			return 0
+		}
+		if cs, ok := res.(fccompose.ClusterState); ok {
+			printClusterSummary(stdout, cs)
 			return 0
 		}
 	}
