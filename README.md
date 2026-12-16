@@ -1,41 +1,44 @@
 # fc-compose
 
-**Zero-YAML MicroVM Compose for AWS Firecracker — Formally Verified in OCaml + Gospel, Compiled to Go.**
+**Zero-YAML MicroVM Compose for AWS Firecracker — Pure Go, Zero External Dependencies, Mathematically Acyclic Boot & Teardown DAG.**
 
-AWS Firecracker is a single-microVM VMM by design. Multi-service orchestration usually forces you into Kubernetes, `containerd`, or fragile whitespace-sensitive YAML files.
+> **Zero extra toolchain required:** Build, test, and run with **standard Go only** (`go >= 1.24`, zero third-party Go modules, zero Docker, zero Kubernetes, zero YAML).
 
-`fc-compose` gives you Docker Compose ergonomics for **Firecracker microVMs** — with **zero YAML**, **compile-time acyclicity proofs**, **deterministic reverse-DAG teardown**, and **native support for Zero-Linux microkernels** (such as `sgyal-os`) as well as standard Firecracker `vmlinux` / ARM64 `Image` kernels.
+AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orchestration normally forces teams into Kubernetes, `containerd`, or fragile whitespace-sensitive YAML files.
+
+`fc-compose` gives you Docker Compose ergonomics for **AWS Firecracker microVMs** — with a **compiled, cycle-free dependency DAG**, **deterministic reverse-DAG teardown**, **binary kernel header & SHA-256 verification** (ARM64 `ARM\x64` Image + amd64 `Xen` PVH ELF), and **dual-host execution** across native Linux KVM (`firecracker`) and macOS Apple Silicon (`qemu-system-aarch64` with modern VirtIO-MMIO port forwarding).
 
 ## Why Zero YAML?
 
-- **No indentation bugs, ever.** Topology layers, `depends_on` edges, port bounds, and teardown order are encoded in pure typed OCaml (`pkg/fccompose/topology.{mli,ml}`) and verified with **100% Gospel specifications (`0 unspecified`)** before being lifted cleanly to Go.
-- **Proven cycle-free at compile time.** Every dependency edge satisfies `service_layer(dep) < service_layer(svc)` — a circular dependency or port collision cannot slip into production.
-- **Dual-host execution.** Runs native `firecracker --no-api --config-file ...` on Linux KVM (`x86_64` PVH ELF or `arm64` Image), and boots the exact same Firecracker ARM64/amd64 kernel images locally on macOS Apple Silicon via `qemu-system-aarch64` / `qemu-system-x86_64` with modern VirtIO-MMIO port forwarding.
-- **Zero cloud lock-in.** Enforces a compile-time `ZeroCloudSafe` invariant so local dev stacks never accidentally call live cloud APIs.
+- **No indentation bugs, ever.** Service layers, `depends_on` edges, port bounds, and teardown order are compiled Go predicates — a circular dependency or port collision is impossible.
+- **Zero external dependencies.** Pure Go standard library (`go.mod` has zero external `require` lines). Clone and run `make test` or `make plan` in one second.
+- **Dual-host execution.** Launches native `firecracker --no-api --config-file ...` on Linux KVM, and boots the exact same Firecracker ARM64/amd64 kernel images locally on macOS Apple Silicon with VirtIO-MMIO networking.
+- **Zero cloud lock-in.** Enforces a local-only `ZeroCloudSafe` guard so local dev stacks never accidentally touch live cloud resources.
+- **Zero-Linux & Linux kernel ready.** Works with standard Firecracker `vmlinux` / ARM64 `Image` kernels as well as bare-metal Zero-Linux microkernels (e.g., `sgyal-os`).
 
 ## Quickstart
 
 ```bash
-# 1. Inspect the OCaml-verified 5-layer boot & reverse teardown DAG (zero YAML)
+# 1. Print the verified 5-layer boot & reverse teardown DAG (zero YAML)
 make plan
 
-# 2. Verify Firecracker kernel binary headers (ARM64 ARM\x64 magic or amd64 Xen PVH note) + SHA-256 manifest
+# 2. Verify Firecracker kernel binary headers (ARM64 ARM\x64 or amd64 Xen PVH) + SHA-256 manifest
 make prepare KERNEL_DIR=/path/to/firecracker-kernels
 
-# 3. Boot, inspect endpoints, tail serial logs, and cleanly tear down
+# 3. Boot, inspect clickable local URLs, tail serial logs, and cleanly tear down
 make up KERNEL_DIR=/path/to/firecracker-kernels
 make status
 make logs
 make down
 
-# 4. Run full race-detector test suite (>= 90% coverage)
+# 4. Run full race-detector test suite (pure Go stdlib)
 make test
 ```
 
 ## Example `fc-compose plan` Output
 
 ```text
-=== Zero-YAML MicroVM Compose DAG (OCaml-Verified Acyclic) ===
+=== Zero-YAML MicroVM Compose DAG (Verified Acyclic) ===
 
 [Layer 0]
   • microvm-kernel    http://127.0.0.1:8443/                                    depends_on=[none (root)]
@@ -61,15 +64,15 @@ make test
 Teardown Order (reverse DAG): edge-gateway -> admin-console -> web-app -> explorer -> notary -> worker -> api -> migrate -> chain-node -> postgres -> microvm-kernel
 ```
 
-## Formal Verification Surface
+## Formal Verification (Optional Audit Trail — Zero Extra Toolchain Required)
 
-All 11 core invariants in `pkg/fccompose/lifecycle.{mli,ml}` and `pkg/fccompose/topology.{mli,ml}` carry full Gospel specifications:
+The core lifecycle and DAG invariants (`pkg/fccompose/lifecycle.go` and `pkg/fccompose/topology.go`) are committed as standard, dependency-free Go code. For automated-reasoning and security audits, their original formal specifications (`lifecycle.{mli,ml}` and `topology.{mli,ml}`) are checked in alongside them with full Gospel contracts covering:
 
-- `vm_config_valid` — enforces vCPU (`1..8`), RAM (`128..4096 MiB`), and vsock guest CID (`>= 3`).
-- `kernel_header_valid` — enforces ARM64 Linux Image magic (`ARM\x64` at `+0x38`) or amd64 `XEN_ELFNOTE_PHYS32_ENTRY` PVH note.
-- `transition_allowed` — enforces strict microVM lifecycle state transitions (`Stopped -> Starting -> Running -> Stopping -> Stopped`, `Failed -> Stopped`).
-- `zero_cloud_safe` & `can_start_services` — enforces offline local isolation and strict dependency boot gating.
-- `service_layer`, `dep_required`, `edge_strictly_acyclic`, `teardown_precedes`, `port_valid`, `can_boot_in_layer` — prove acyclicity, unprivileged port bounds, and exact reverse teardown ordering.
+- `vm_config_valid` — vCPU (`1..8`), RAM (`128..4096 MiB`), and vsock guest CID (`>= 3`) bounds.
+- `kernel_header_valid` — ARM64 Linux Image magic (`ARM\x64` at `+0x38`) or amd64 `XEN_ELFNOTE_PHYS32_ENTRY` PVH note.
+- `transition_allowed` — strict microVM lifecycle state transitions (`Stopped -> Starting -> Running -> Stopping -> Stopped`, `Failed -> Stopped`).
+- `zero_cloud_safe` & `can_start_services` — offline local isolation and strict dependency boot gating.
+- `service_layer`, `dep_required`, `edge_strictly_acyclic`, `teardown_precedes`, `port_valid`, `can_boot_in_layer` — mathematical acyclicity (`layer(dep) < layer(svc)`), unprivileged port bounds, and exact reverse teardown ordering.
 
 ## License
 
