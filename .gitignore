@@ -1,0 +1,4 @@
+build/
+fc-compose
+*.out
+.DS_Store
