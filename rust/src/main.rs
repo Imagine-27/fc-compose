@@ -27,17 +27,30 @@ fn main() -> ExitCode {
         }
         "ci-plan" => {
             let mut slot = 1_i64;
+            let mut job_id = 42001_i64;
+            let mut repo = String::from("jgrant27/fc-compose");
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--slot" && i + 1 < args.len() {
-                    slot = args[i + 1].parse::<i64>().unwrap_or(0);
-                    i += 2;
-                } else {
-                    eprintln!("fc-compose ci-plan: unknown flag {}", args[i]);
-                    return ExitCode::from(2);
+                match args[i].as_str() {
+                    "--slot" | "-slot" if i + 1 < args.len() => {
+                        slot = args[i + 1].parse::<i64>().unwrap_or(0);
+                        i += 2;
+                    }
+                    "--job" | "-job" if i + 1 < args.len() => {
+                        job_id = args[i + 1].parse::<i64>().unwrap_or(42001);
+                        i += 2;
+                    }
+                    "--repo" | "-repo" if i + 1 < args.len() => {
+                        repo = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("fc-compose ci-plan: unknown flag {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
-            match build_ci_slot_plan(slot, 1001, "jgrant27/fc-compose") {
+            match build_ci_slot_plan(slot, job_id, &repo) {
                 Ok(plan) => {
                     print!("{}", format_ci_slot_plan(&plan));
                     ExitCode::SUCCESS

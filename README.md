@@ -21,7 +21,7 @@ make rust-plan
 
 # 2. Inspect a per-job isolated CI slot bridge + multi-microVM DAG (fcbr<slot> 172.16.<slot>.0/24)
 make ci-plan
-cargo run --manifest-path rust/Cargo.toml -- ci-plan 3 42001 jgrant27/fc-compose
+cargo run --manifest-path rust/Cargo.toml -- ci-plan --slot 3 --job 42001 --repo jgrant27/fc-compose
 
 # 3. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle cost)
 make ci-cfn
