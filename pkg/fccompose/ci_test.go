@@ -894,10 +894,23 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if _, err := poller.PollOnce(context.Background()); err == nil {
 		t.Fatal("expected unreachable BaseURL to return error")
 	}
-	if jobMatchesRepoLabels(nil, []string{"self-hosted"}) || jobMatchesRepoLabels([]string{"self-hosted"}, []string{"self-hosted", "missing-label"}) {
+	if jobMatchesRepoLabels(nil, []string{"self-hosted"}) || jobMatchesRepoLabels([]string{"self-hosted", "missing-label"}, []string{"self-hosted"}) {
 		t.Fatal("expected unmatched labels to return false")
 	}
-	// Verify tcp:// HealthURL support in NetHealthProber
+	// Verify tcp:// HealthURL support in NetHealthProber & KVM OnSlotExited poller hook
+	kvmPoller, kperr := NewMultiRepoFleetPoller("ghs_fleet", 2, golden, work, minter, kvm)
+	if kperr != nil || kvm.OnSlotExited == nil {
+		t.Fatalf("expected KVM poller to wire OnSlotExited: err=%v", kperr)
+	}
+	_, _ = kvmPoller.Allocator.Acquire(8801, "LEGEND-Rail/tekel", time.Now())
+	kvm.OnSlotExited(CISlotPlan{Slot: 1, JobID: 8801})
+	doneLog := filepath.Join(tmp, "runner-done.log")
+	_ = os.WriteFile(doneLog, []byte("FC_RUNNER_EXEC_DONE slot=1 job=8801\n"), 0o644)
+	kvm.mu.Lock()
+	kvm.activeVMs[2] = []runningSlotVM{{node: CISlotNode{ServiceID: 11, Name: "gh-runner", Layer: 4}, pid: 1}}
+	kvm.mu.Unlock()
+	kvm.watchEphemeralRunnerExit(CISlotPlan{Slot: 2, JobID: 8802, BridgeName: "fcbr2"}, doneLog)
+
 	tcpLn, terr := net.Listen("tcp", "127.0.0.1:0")
 	if terr != nil {
 		t.Fatal(terr)

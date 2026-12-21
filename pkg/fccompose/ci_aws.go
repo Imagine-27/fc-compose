@@ -7,10 +7,11 @@ import (
 	"strings"
 )
 
-// Pinned Firecracker v1.19.0 aarch64 release artifact and guest kernel SHA-256 digests (#4).
+// Pinned Firecracker v1.19.0 aarch64 release artifact, Alpine Linux 3.21 minirootfs, and guest kernel SHA-256 digests (#4).
 const (
 	PinnedFirecrackerVersion     = "v1.19.0"
 	PinnedFirecrackerARM64SHA256 = "73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d"
+	PinnedAlpineMinirootfsURL    = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz"
 	PinnedGuestKernelURL         = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155"
 	PinnedGuestKernelSHA256      = "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
 )
@@ -123,6 +124,9 @@ install -m 0755 release-%s-aarch64/firecracker-%s-aarch64 /usr/local/bin/firecra
 curl -fsSL --retry 3 -o /var/lib/fc-compose/golden/vmlinux %q
 printf '%s  /var/lib/fc-compose/golden/vmlinux\n' | sha256sum -c -
 
+# Standardized Alpine Linux 3.21 minirootfs golden guest base (zero Ubuntu/glibc bloat).
+curl -fsSL --retry 3 -o /var/lib/fc-compose/golden/alpine-minirootfs.tar.gz %q
+
 # Idle-drain watchdog: shuts down and terminates the Spot host once all slots drain idle for %ds (#4, #5).
 (
   while true; do
@@ -148,6 +152,7 @@ export FC_CI_GH_TOKEN_SSM=%q
 		PinnedFirecrackerVersion, PinnedFirecrackerVersion,
 		PinnedGuestKernelURL,
 		PinnedGuestKernelSHA256,
+		PinnedAlpineMinirootfsURL,
 		c.MinIdleSecs,
 		c.MinIdleSecs,
 		c.MaxSlots,
@@ -350,7 +355,7 @@ func DefaultRepoLabelCutover() []RepoLabelMapping {
 		{
 			Repo:              "LEGEND-Rail/enigma",
 			RetiredHostRunner: "lucifer-enigma",
-			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			RunsOnLabels:      []string{"self-hosted", "enigma-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "enigma-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
@@ -371,7 +376,7 @@ func DefaultRepoLabelCutover() []RepoLabelMapping {
 		{
 			Repo:              "LEGEND-Rail/tekel",
 			RetiredHostRunner: "lucifer-tekel",
-			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			RunsOnLabels:      []string{"self-hosted", "tekel-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "tekel-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
@@ -385,14 +390,14 @@ func DefaultRepoLabelCutover() []RepoLabelMapping {
 		{
 			Repo:              "LEGEND-Rail/gitproof",
 			RetiredHostRunner: "lucifer-gitproof",
-			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			RunsOnLabels:      []string{"self-hosted", "gitproof-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "gitproof-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
 			Repo:              "LEGEND-Rail/gitproof-verify",
 			RetiredHostRunner: "lucifer-gitproof-verify",
-			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			RunsOnLabels:      []string{"self-hosted", "gitproof-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "gitproof-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},

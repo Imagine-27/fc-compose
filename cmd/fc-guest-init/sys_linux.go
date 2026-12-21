@@ -8,28 +8,64 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"syscall"
 	"unsafe"
 )
 
 const (
-	afVsock       = 40
-	vmaddrCIDAny  = 0xFFFFFFFF
+	afVsock      = 40
+	vmaddrCIDAny = 0xFFFFFFFF
 )
 
 func setupGuestOS() error {
-	_ = os.MkdirAll("/proc", 0o555)
-	_ = os.MkdirAll("/dev", 0o755)
-	_ = os.MkdirAll("/tmp", 0o1777)
 	_ = syscall.Mount("proc", "/proc", "proc", 0, "")
+	_ = syscall.Mount("sysfs", "/sys", "sysfs", 0, "")
+	_ = syscall.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
+	_ = os.MkdirAll("/dev/pts", 0o755)
+	_ = syscall.Mount("devpts", "/dev/pts", "devpts", 0, "")
+	_ = os.MkdirAll("/dev/shm", 0o1777)
+	_ = syscall.Mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=256m")
+	_ = syscall.Mount("tmpfs", "/tmp", "tmpfs", 0, "size=512m")
+	_ = syscall.Mount("tmpfs", "/run", "tmpfs", 0, "size=256m")
+	_ = os.WriteFile("/run/resolv.conf", []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0o644)
+
+	if _, err := os.Stat("/dev/vdb"); err == nil {
+		_ = os.MkdirAll("/scratch", 0o755)
+		if merr := syscall.Mount("/dev/vdb", "/scratch", "ext4", 0, ""); merr != nil {
+			_ = exec.Command("mkfs.ext4", "-F", "-q", "/dev/vdb").Run()
+			_ = syscall.Mount("/dev/vdb", "/scratch", "ext4", 0, "")
+		}
+	}
 	return nil
 }
 
-func configureGuestNetwork(guestIP string) error {
+func mountTmpfs(target, sizeOpt string) error {
+	_ = os.MkdirAll(target, 0o700)
+	return syscall.Mount("tmpfs", target, "tmpfs", 0, "size="+sizeOpt)
+}
+
+func poweroffGuest() {
+	syscall.Sync()
+	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)
+}
+
+func configureGuestNetwork(guestIP, gatewayIP string) error {
 	if err := configureIPv4Iface("lo", "127.0.0.1", "255.0.0.0"); err != nil {
 		return err
 	}
-	return configureIPv4Iface("eth0", guestIP, "255.255.255.0")
+	if err := configureIPv4Iface("eth0", guestIP, "255.255.255.0"); err != nil {
+		return err
+	}
+	if gatewayIP != "" {
+		for _, ipBin := range []string{"/usr/sbin/ip", "/sbin/ip", "/bin/ip"} {
+			if _, err := os.Stat(ipBin); err == nil {
+				_ = exec.Command(ipBin, "route", "replace", "default", "via", gatewayIP, "dev", "eth0").Run()
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func configureIPv4Iface(ifName, ipStr, maskStr string) error {
@@ -85,7 +121,6 @@ func listenVsock(port uint32) (func() (io.ReadWriteCloser, error), error) {
 	if errno != 0 {
 		return nil, fmt.Errorf("socket(AF_VSOCK): %w", errno)
 	}
-	// struct sockaddr_vm (16 bytes): family(u16), reserved1(u16), port(u32), cid(u32), flags+zero(4B)
 	var sa [16]byte
 	binary.NativeEndian.PutUint16(sa[0:2], afVsock)
 	binary.NativeEndian.PutUint32(sa[4:8], port)

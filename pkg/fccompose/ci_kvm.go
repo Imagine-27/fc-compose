@@ -91,10 +91,12 @@ type KVMFirecrackerSlotBackend struct {
 	KernelPath     string
 	VCPU           int64
 	MemMiB         int64
+	ScratchSizeMiB int64
 	Runner         HostCommandRunner
 	Prober         HealthProber
 	ReadyTimeout   time.Duration
 	PollInterval   time.Duration
+	OnSlotExited   func(plan CISlotPlan)
 
 	mu         sync.Mutex
 	activeVMs  map[int64][]runningSlotVM
@@ -200,8 +202,18 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 		if err != nil {
 			return err
 		}
-		_ = f.Truncate(16 << 20) // 16 MiB sparse scratch drive
+		scratchMiB := b.ScratchSizeMiB
+		if scratchMiB <= 0 {
+			scratchMiB = 16
+			if n.IsRunner || n.Name == "postgres" {
+				scratchMiB = 4096
+			}
+		}
+		_ = f.Truncate(scratchMiB << 20)
 		_ = f.Close()
+		if scratchMiB >= 256 {
+			_ = b.Runner.Run(ctx, "mkfs.ext4", "-F", "-q", n.ScratchDrivePath)
+		}
 	}
 
 	// 1. Setup isolated bridge fcbr<slot> + iptables cross-slot & IMDS block (#1)
@@ -215,6 +227,9 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	if err := b.Runner.Run(ctx, "ip", "link", "set", plan.BridgeName, "up"); err != nil {
 		return err
 	}
+	_ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", plan.SubnetCIDR, "!", "-d", "172.16.0.0/16", "-j", "MASQUERADE")
+	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-o", plan.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-j", "ACCEPT")
 	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
 	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
 	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
@@ -290,7 +305,33 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	b.mu.Lock()
 	b.lastProofs[plan.Slot] = proof
 	b.mu.Unlock()
+
+	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
+		runnerLog := filepath.Join(filepath.Dir(runnerNode.VMConfigPath), fmt.Sprintf("%s.log", runnerNode.Name))
+		go b.watchEphemeralRunnerExit(plan, runnerLog)
+	}
 	return nil
+}
+
+func (b *KVMFirecrackerSlotBackend) watchEphemeralRunnerExit(plan CISlotPlan, runnerLog string) {
+	for {
+		time.Sleep(500 * time.Millisecond)
+		b.mu.Lock()
+		_, active := b.activeVMs[plan.Slot]
+		b.mu.Unlock()
+		if !active {
+			return
+		}
+		raw, err := os.ReadFile(runnerLog)
+		if err == nil && strings.Contains(string(raw), "FC_RUNNER_EXEC_DONE") {
+			time.Sleep(300 * time.Millisecond)
+			_ = b.TeardownSlot(context.Background(), plan)
+			if b.OnSlotExited != nil {
+				b.OnSlotExited(plan)
+			}
+			return
+		}
+	}
 }
 
 func (b *KVMFirecrackerSlotBackend) waitSlotNodeReady(ctx context.Context, n CISlotNode, logPath string) error {
@@ -356,6 +397,9 @@ func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlo
 	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
 	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
 	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-o", plan.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-D", "POSTROUTING", "-s", plan.SubnetCIDR, "!", "-d", "172.16.0.0/16", "-j", "MASQUERADE")
 	_ = b.Runner.Run(ctx, "ip", "link", "del", plan.BridgeName)
 	return WipeSlotEphemeralArtifacts(plan)
 }
@@ -374,6 +418,9 @@ type CISmokeReport struct {
 
 // RunCISmokeE2E boots a full 6-microVM CI job slot, proves virtio-vsock JIT delivery + sibling mesh, and tears down.
 func RunCISmokeE2E(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo string, goldenDir, workDir string) (CISmokeReport, error) {
+	if backend.ScratchSizeMiB <= 0 {
+		backend.ScratchSizeMiB = 16
+	}
 	labels := LabelsForRepo(repo)
 	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, CITopology())
 	if err != nil {
@@ -471,6 +518,27 @@ func NewMultiRepoFleetPoller(token string, maxSlots int64, goldenDir, workDir st
 	if minter == nil {
 		minter = GitHubRESTJITMinter{Token: token}
 	}
+	if backend != nil {
+		if kvmB, ok := backend.(*KVMFirecrackerSlotBackend); ok {
+			p := &MultiRepoFleetPoller{
+				BaseURL:    "https://api.github.com",
+				Token:      token,
+				Repos:      DefaultCodeRepoFleet(),
+				Allocator:  alloc,
+				Minter:     minter,
+				Backend:    backend,
+				GoldenDir:  goldenDir,
+				WorkDir:    workDir,
+				Client:     &http.Client{Timeout: 10 * time.Second},
+				Now:        func() time.Time { return time.Now().UTC() },
+				dispatched: make(map[int64]CISlotPlan),
+			}
+			kvmB.OnSlotExited = func(plan CISlotPlan) {
+				p.Allocator.Release(plan.JobID, p.Now())
+			}
+			return p, nil
+		}
+	}
 	return &MultiRepoFleetPoller{
 		BaseURL:    "https://api.github.com",
 		Token:      token,
@@ -495,7 +563,7 @@ func (p *MultiRepoFleetPoller) PollOnce(ctx context.Context) ([]CISlotPlan, erro
 			return booted, err
 		}
 		for _, job := range jobs {
-			if !jobMatchesRepoLabels(job.Labels, repoCfg.RunsOnLabels) {
+			if !jobMatchesRepoLabels(job.Labels, repoCfg.RunsOnLabels) && !jobMatchesRepoLabels(job.Labels, repoCfg.JITRunnerLabels) {
 				continue
 			}
 			p.mu.Lock()
@@ -545,19 +613,20 @@ func (p *MultiRepoFleetPoller) PollOnce(ctx context.Context) ([]CISlotPlan, erro
 	return booted, nil
 }
 
-func jobMatchesRepoLabels(jobLabels, required []string) bool {
-	if len(jobLabels) == 0 || len(required) == 0 {
+// jobMatchesRepoLabels returns true when every label requested by jobLabels is provided by offeredLabels (and no macOS/windows label is requested).
+func jobMatchesRepoLabels(jobLabels, offeredLabels []string) bool {
+	if len(jobLabels) == 0 || len(offeredLabels) == 0 {
 		return false
 	}
-	have := make(map[string]bool, len(jobLabels))
-	for _, l := range jobLabels {
-		if strings.EqualFold(l, "macOS") || strings.EqualFold(l, "windows") {
+	offered := make(map[string]bool, len(offeredLabels))
+	for _, l := range offeredLabels {
+		offered[strings.ToLower(l)] = true
+	}
+	for _, req := range jobLabels {
+		if strings.EqualFold(req, "macOS") || strings.EqualFold(req, "windows") {
 			return false
 		}
-		have[strings.ToLower(l)] = true
-	}
-	for _, req := range required {
-		if !have[strings.ToLower(req)] {
+		if !offered[strings.ToLower(req)] {
 			return false
 		}
 	}
@@ -566,22 +635,32 @@ func jobMatchesRepoLabels(jobLabels, required []string) bool {
 
 func (p *MultiRepoFleetPoller) fetchQueuedJobs(ctx context.Context, repo string) ([]QueuedWorkflowJob, error) {
 	base := strings.TrimRight(p.BaseURL, "/")
-	runsURL := fmt.Sprintf("%s/repos/%s/actions/runs?status=queued&per_page=10", base, repo)
-	rawRuns, err := p.getJSON(ctx, runsURL)
-	if err != nil {
-		return nil, err
-	}
-	var runsResp struct {
-		WorkflowRuns []struct {
-			ID int64 `json:"id"`
-		} `json:"workflow_runs"`
-	}
-	if err := json.Unmarshal(rawRuns, &runsResp); err != nil {
-		return nil, err
+	var runIDs []int64
+	seenRun := make(map[int64]bool)
+	for _, st := range []string{"queued", "in_progress"} {
+		runsURL := fmt.Sprintf("%s/repos/%s/actions/runs?status=%s&per_page=10", base, repo, st)
+		rawRuns, err := p.getJSON(ctx, runsURL)
+		if err != nil {
+			return nil, err
+		}
+		var runsResp struct {
+			WorkflowRuns []struct {
+				ID int64 `json:"id"`
+			} `json:"workflow_runs"`
+		}
+		if err := json.Unmarshal(rawRuns, &runsResp); err != nil {
+			return nil, err
+		}
+		for _, r := range runsResp.WorkflowRuns {
+			if !seenRun[r.ID] {
+				seenRun[r.ID] = true
+				runIDs = append(runIDs, r.ID)
+			}
+		}
 	}
 	var out []QueuedWorkflowJob
-	for _, run := range runsResp.WorkflowRuns {
-		jobsURL := fmt.Sprintf("%s/repos/%s/actions/runs/%d/jobs", base, repo, run.ID)
+	for _, runID := range runIDs {
+		jobsURL := fmt.Sprintf("%s/repos/%s/actions/runs/%d/jobs", base, repo, runID)
 		rawJobs, err := p.getJSON(ctx, jobsURL)
 		if err != nil {
 			return nil, err
@@ -601,7 +680,7 @@ func (p *MultiRepoFleetPoller) fetchQueuedJobs(ctx context.Context, repo string)
 			if j.Status == "queued" {
 				out = append(out, QueuedWorkflowJob{
 					Repo:   repo,
-					RunID:  run.ID,
+					RunID:  runID,
 					JobID:  j.ID,
 					Name:   j.Name,
 					Labels: j.Labels,

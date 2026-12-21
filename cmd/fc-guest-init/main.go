@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jgrant27/fc-compose/pkg/fccompose"
 )
+
+var siblingProbeTimeout = 2 * time.Second
 
 type guestConfig struct {
 	Slot    int64
@@ -63,8 +66,6 @@ func parseKernelCmdline(cmdline string) guestConfig {
 	return cfg
 }
 
-var siblingProbeTimeout = 2 * time.Second
-
 func probeSiblings(slot int64) ([]string, bool) {
 	client := &http.Client{Timeout: siblingProbeTimeout}
 	var okList []string
@@ -105,12 +106,68 @@ func probeSiblings(slot int64) ([]string, bool) {
 }
 
 func tokenExistsOnDisk() bool {
-	for _, p := range []string{"/root/.credentials", "/opt/actions-runner/.credentials", "/tmp/jitconfig"} {
+	for _, p := range []string{"/root/.credentials", "/opt/actions-runner/.credentials", "/scratch/.credentials", "/tmp/jitconfig"} {
 		if _, err := os.Stat(p); err == nil {
 			return true
 		}
 	}
 	return false
+}
+
+func findPostgresBinDir() string {
+	if p, err := exec.LookPath("initdb"); err == nil && p != "" {
+		return filepath.Dir(p)
+	}
+	matches, _ := filepath.Glob("/usr/lib/postgresql/*/bin")
+	if len(matches) > 0 {
+		return matches[len(matches)-1]
+	}
+	return ""
+}
+
+func startRealOrStubPostgres(cfg guestConfig) {
+	pgBin := findPostgresBinDir()
+	if pgBin != "" {
+		pgData := "/scratch/pgdata"
+		_ = os.MkdirAll(pgData, 0o700)
+		_ = exec.Command("chown", "-R", "postgres:postgres", "/scratch").Run()
+		_ = exec.Command("mkdir", "-p", "/run/postgresql").Run()
+		_ = exec.Command("chown", "-R", "postgres:postgres", "/run/postgresql").Run()
+		initCmd := fmt.Sprintf("%s/initdb -D %s --auth=trust --no-locale --encoding=UTF8", pgBin, pgData)
+		if err := exec.Command("su", "-", "postgres", "-c", initCmd).Run(); err == nil {
+			confPath := filepath.Join(pgData, "postgresql.conf")
+			f, ferr := os.OpenFile(confPath, os.O_APPEND|os.O_WRONLY, 0o600)
+			if ferr == nil {
+				_, _ = fmt.Fprintf(f, "\nlisten_addresses = '*'\nport = %d\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n", cfg.Port)
+				_ = f.Close()
+			}
+			hbaPath := filepath.Join(pgData, "pg_hba.conf")
+			_ = os.WriteFile(hbaPath, []byte("local all all trust\nhost all all 0.0.0.0/0 trust\nhost all all ::/0 trust\n"), 0o600)
+			startCmd := fmt.Sprintf("%s/pg_ctl -D %s -l /scratch/postgres.log -w start", pgBin, pgData)
+			if err := exec.Command("su", "-", "postgres", "-c", startCmd).Run(); err == nil {
+				setupSQL := fmt.Sprintf("%s/psql -p %d -U postgres -c \"CREATE ROLE enigma WITH SUPERUSER LOGIN PASSWORD 'enigma';\" && %s/createdb -p %d -U postgres -O enigma enigma && %s/createdb -p %d -U postgres -O enigma enigma_test && %s/createdb -p %d -U postgres app",
+					pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port)
+				_ = exec.Command("su", "-", "postgres", "-c", setupSQL).Run()
+				fmt.Printf("FC_SERVICE_READY service=postgres engine=postgresql addr=0.0.0.0:%d\n", cfg.Port)
+				select {}
+			}
+		}
+	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "postgres listen failed: %v\n", err)
+		select {}
+	}
+	fmt.Printf("FC_SERVICE_READY service=postgres engine=stub addr=0.0.0.0:%d\n", cfg.Port)
+	for {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			continue
+		}
+		_, _ = c.Write([]byte("POSTGRES_MICROVM_READY\n"))
+		_ = c.Close()
+	}
 }
 
 func main() {
@@ -119,33 +176,20 @@ func main() {
 	}
 	rawCmdline, _ := os.ReadFile("/proc/cmdline")
 	cfg := parseKernelCmdline(string(rawCmdline))
-	if err := configureGuestNetwork(cfg.IP); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-guest-init net warning (%s): %v\n", cfg.IP, err)
+	if err := configureGuestNetwork(cfg.IP, cfg.Gateway); err != nil {
+		fmt.Fprintf(os.Stderr, "fc-guest-init net warning (%s gw=%s): %v\n", cfg.IP, cfg.Gateway, err)
 	}
 
-	fmt.Printf("FC_GUEST_BOOT service=%s slot=%d ip=%s port=%d cid=%d\n",
-		cfg.Service, cfg.Slot, cfg.IP, cfg.Port, cfg.CID)
+	fmt.Printf("FC_GUEST_BOOT service=%s slot=%d ip=%s gw=%s port=%d cid=%d\n",
+		cfg.Service, cfg.Slot, cfg.IP, cfg.Gateway, cfg.Port, cfg.CID)
 
 	switch cfg.Service {
 	case "postgres":
-		ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "postgres listen failed: %v\n", err)
-			select {}
-		}
-		fmt.Printf("FC_SERVICE_READY service=postgres addr=0.0.0.0:%d\n", cfg.Port)
-		for {
-			c, aerr := ln.Accept()
-			if aerr != nil {
-				continue
-			}
-			_, _ = c.Write([]byte("POSTGRES_MICROVM_READY\n"))
-			_ = c.Close()
-		}
+		startRealOrStubPostgres(cfg)
 
 	case "migrate":
 		pgAddr := fmt.Sprintf("172.16.%d.11:55432", cfg.Slot)
-		for attempt := 0; attempt < 40; attempt++ {
+		for attempt := 0; attempt < 60; attempt++ {
 			c, err := net.DialTimeout("tcp", pgAddr, 500*time.Millisecond)
 			if err == nil {
 				_ = c.Close()
@@ -197,13 +241,14 @@ func serveVsockJITRunner(cfg guestConfig) {
 }
 
 func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
-	defer func() { _ = rwc.Close() }()
 	line, err := bufio.NewReader(rwc).ReadBytes('\n')
 	if err != nil && len(line) == 0 {
+		_ = rwc.Close()
 		return
 	}
 	var payload fccompose.JITRunnerPayload
 	if err := json.Unmarshal(line, &payload); err != nil {
+		_ = rwc.Close()
 		return
 	}
 	onDisk := tokenExistsOnDisk()
@@ -224,15 +269,55 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	}
 	raw, _ := json.Marshal(proof)
 	_, _ = rwc.Write(append(raw, '\n'))
+	_ = rwc.Close()
 	fmt.Printf("FC_RUNNER_JIT_PROVED repo=%s runner=%s siblings=%d all_ok=%v token_on_disk=%v\n",
 		payload.Repo, payload.RunnerName, len(siblings), allOK, onDisk)
 
-	if os.Getenv("FC_EXEC_ACTIONS_RUNNER") == "1" {
-		if _, err := os.Stat("/opt/actions-runner/run.sh"); err == nil && payload.EncodedJITConfig != "" {
-			cmd := exec.Command("/opt/actions-runner/run.sh", "--jitconfig", payload.EncodedJITConfig)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			_ = cmd.Run()
+	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
+		if _, err := os.Stat("/opt/actions-runner/bin/Runner.Listener"); err == nil {
+			go executeEphemeralActionsRunner(cfg, payload)
 		}
 	}
+}
+
+func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerPayload) {
+	jitDir := "/run/jit-runner"
+	_ = mountTmpfs(jitDir, "256m")
+	_ = os.Symlink("/opt/actions-runner/bin", filepath.Join(jitDir, "bin"))
+	_ = os.Symlink("/opt/actions-runner/externals", filepath.Join(jitDir, "externals"))
+	_ = os.MkdirAll("/scratch/work", 0o755)
+	_ = os.MkdirAll("/scratch/tmp", 0o1777)
+	_ = os.MkdirAll("/scratch/gocache", 0o755)
+	_ = os.MkdirAll("/scratch/go/bin", 0o755)
+	_ = os.MkdirAll("/scratch/home/.claude/tools", 0o755)
+	_ = os.Symlink("/scratch/work", filepath.Join(jitDir, "_work"))
+	if _, err := os.Stat("/opt/fc-toolchain/bin/fst-index"); err == nil {
+		_ = os.Symlink("/opt/fc-toolchain/bin/fst-index", "/scratch/home/.claude/tools/fst-index")
+	}
+
+	cmd := exec.Command(filepath.Join(jitDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
+	cmd.Dir = jitDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = []string{
+		"RUNNER_ALLOW_RUNASROOT=1",
+		"HOME=/scratch/home",
+		"USER=root",
+		"TMPDIR=/scratch/tmp",
+		"GOCACHE=/scratch/gocache",
+		"GOPATH=/scratch/go",
+		"GOMODCACHE=/scratch/go/pkg/mod",
+		"GOTOOLCHAIN=auto",
+		"DEBIAN_FRONTEND=noninteractive",
+		"AWS_EC2_METADATA_DISABLED=true",
+		fmt.Sprintf("FC_SLOT=%d", cfg.Slot),
+		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", cfg.Slot),
+		"FC_POSTGRES_PORT=55432",
+		fmt.Sprintf("FC_POSTGRES_URL=postgres://enigma:enigma@172.16.%d.11:55432/enigma_test?sslmode=disable", cfg.Slot),
+		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
+	err := cmd.Run()
+	fmt.Printf("FC_RUNNER_EXEC_DONE slot=%d job=%d err=%v\n", cfg.Slot, payload.JobID, err)
+	poweroffGuest()
 }

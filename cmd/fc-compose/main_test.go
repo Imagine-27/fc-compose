@@ -116,6 +116,14 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("expected ci-fleet -poll-once without token to exit 1, got %d", code)
 	}
 	out.Reset()
+	if code := run([]string{"ci-fleet", "-poll-loops", "1", "-kernel-path", "/vmlinux", "-vcpu", "0", "-github-token", "t"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-fleet with invalid vcpu=0 to exit 1, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"ci-fleet", "-poll-loops", "2", "-github-token", "bad-offline-tok"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-fleet -poll-loops 2 with invalid token to exit 1, got %d", code)
+	}
+	out.Reset()
 	if code := run([]string{"ci-smoke", "-vcpu", "0"}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected ci-smoke with vcpu=0 to exit 1, got %d", code)
 	}

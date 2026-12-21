@@ -85,6 +85,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciKernelPath := fs.String("kernel-path", "", "Path to guest vmlinux kernel image for ci-smoke / ci-fleet")
 	ciGoldenDir := fs.String("golden-dir", "", "Directory containing read-only golden .ext4 rootfs images")
 	ciPollOnce := fs.Bool("poll-once", false, "Run a single outbound multi-repo queue poll cycle in ci-fleet")
+	ciPollLoops := fs.Int("poll-loops", 0, "Run N outbound multi-repo queue poll cycles (with 3s sleep) in ci-fleet")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -184,13 +185,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		res = fccompose.DefaultRepoLabelCutover()
 	case "ci-fleet":
 		fleet := fccompose.DefaultCodeRepoFleet()
-		if !*ciPollOnce {
+		if !*ciPollOnce && *ciPollLoops <= 0 {
 			res = map[string]any{
-				"mode":                "zero-inbound-https-poller",
-				"inbound_ports":       0,
-				"linux_code_repos":    len(fleet),
-				"max_concurrent_vms":  *ciMaxSlots * 6,
-				"fleet_repositories":  fleet,
+				"mode":               "zero-inbound-https-poller",
+				"inbound_ports":      0,
+				"linux_code_repos":   len(fleet),
+				"max_concurrent_vms": *ciMaxSlots * 6,
+				"fleet_repositories": fleet,
 			}
 			break
 		}
@@ -200,13 +201,42 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		var backend fccompose.SlotLifecycleBackend
 		if *ciKernelPath != "" {
-			backend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, *ciKernelPath, *vcpu, *memMiB)
+			var kvmB *fccompose.KVMFirecrackerSlotBackend
+			kvmB, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, *ciKernelPath, *vcpu, *memMiB)
+			if err == nil {
+				kvmB.ReadyTimeout = 30 * time.Second
+				backend = kvmB
+			}
 		}
 		if err == nil {
 			var poller *fccompose.MultiRepoFleetPoller
 			poller, err = fccompose.NewMultiRepoFleetPoller(*ciToken, *ciMaxSlots, golden, filepath.Join(*buildDir, "ci-work"), nil, backend)
 			if err == nil {
-				res, err = poller.PollOnce(context.Background())
+				loops := *ciPollLoops
+				if loops <= 0 {
+					loops = 1
+				}
+				var allBooted []fccompose.CISlotPlan
+				for i := 0; i < loops; i++ {
+					var b []fccompose.CISlotPlan
+					b, err = poller.PollOnce(context.Background())
+					allBooted = append(allBooted, b...)
+					if err != nil || i+1 == loops {
+						break
+					}
+					time.Sleep(3 * time.Second)
+				}
+				// If loops > 1 and jobs are still running in KVM slots, wait for slots to drain
+				if err == nil && *ciPollLoops > 1 {
+					for wait := 0; wait < 240; wait++ {
+						active, starting, _ := poller.Allocator.Counts(time.Now())
+						if active == 0 && starting == 0 {
+							break
+						}
+						time.Sleep(2 * time.Second)
+					}
+				}
+				res = allBooted
 			}
 		}
 	case "ci-smoke":

@@ -11,7 +11,13 @@ func setupGuestOS() error {
 	return nil
 }
 
-func configureGuestNetwork(_ string) error {
+func mountTmpfs(_, _ string) error {
+	return nil
+}
+
+func poweroffGuest() {}
+
+func configureGuestNetwork(_, _ string) error {
 	return nil
 }
 

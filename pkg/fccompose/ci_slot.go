@@ -320,8 +320,21 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 		cfg.NetworkInterfaces = []FirecrackerNIC{
 			{IfaceID: "eth0", GuestMAC: n.GuestMAC, HostDevName: n.TAPDevice},
 		}
-		cfg.MachineConfig.VCPUCount = vcpu
-		cfg.MachineConfig.MemSizeMiB = memMiB
+		nodeVCPU := int64(1)
+		nodeMem := memMiB
+		if n.IsRunner {
+			nodeVCPU = vcpu
+		} else if n.Name == "postgres" {
+			if nodeMem > 512 {
+				nodeMem = 512
+			}
+		} else {
+			if nodeMem > 128 {
+				nodeMem = 128
+			}
+		}
+		cfg.MachineConfig.VCPUCount = nodeVCPU
+		cfg.MachineConfig.MemSizeMiB = nodeMem
 		cfg.Vsock.GuestCID = n.GuestCID
 		cfg.Vsock.UDSPath = n.VsockPath
 
