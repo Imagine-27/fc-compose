@@ -431,14 +431,14 @@ func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 		t.Fatal("expected open SSH inbound port to be rejected by GravitonMetalValid")
 	}
 
-	// Multi-repo label cutover table (#6): 13 total repos (12 Linux Firecracker fleet + 1 macOS-flagged wayside)
+	// Multi-repo label cutover table (#6): 15 total code repos (14 Linux Firecracker fleet + 1 macOS-flagged wayside)
 	cutover := DefaultRepoLabelCutover()
-	if len(cutover) != 13 {
-		t.Fatalf("expected 13 migrated repos from lucifer, got %d", len(cutover))
+	if len(cutover) != 15 {
+		t.Fatalf("expected 15 migrated repos from lucifer, got %d", len(cutover))
 	}
 	fleet := DefaultCodeRepoFleet()
-	if len(fleet) != 12 {
-		t.Fatalf("expected 12 Linux Firecracker code repos, got %d", len(fleet))
+	if len(fleet) != 14 {
+		t.Fatalf("expected 14 Linux Firecracker code repos, got %d", len(fleet))
 	}
 	for _, row := range cutover {
 		if !strings.HasPrefix(row.RetiredHostRunner, "lucifer-") || row.TargetPool != "fc-compose-graviton-spot" {
@@ -737,7 +737,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCISmokeE2E: %v", err)
 	}
-	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 12 {
+	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 14 {
 		t.Fatalf("unexpected smoke report: %+v", rep)
 	}
 	if got := LabelsForRepo("jgrant27/chi-reclaim"); len(got) == 0 || got[len(got)-1] != "chi-reclaim-ci" {

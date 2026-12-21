@@ -397,6 +397,20 @@ func DefaultRepoLabelCutover() []RepoLabelMapping {
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
+			Repo:              "LEGEND-Rail/gitproof-action",
+			RetiredHostRunner: "lucifer-gitproof",
+			RunsOnLabels:      []string{"self-hosted", "gitproof-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "gitproof-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/legend-id-sidecar",
+			RetiredHostRunner: "lucifer-legend",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
 			Repo:              "LEGEND-Rail/wayside",
 			RetiredHostRunner: "lucifer-wayside",
 			RunsOnLabels:      []string{"self-hosted", "macOS", "ARM64", "legend-ci"},
