@@ -959,7 +959,9 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example\n"), 0o644)
 	var execOut bytes.Buffer
 	kvm.ScratchSizeMiB = 1
+	kvm.ExportDir = filepath.Join(tmp, "exported")
 	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "LEGEND-Rail/gitproof-verify", golden, work, wsDir, "go test ./...", &execOut)
+	kvm.ExportDir = ""
 	if execErr != nil || execCode != 0 || !execRep.TornDown || execRep.MicroVMCount != 1 {
 		t.Fatalf("RunCIExec failed: code=%d err=%v rep=%+v", execCode, execErr, execRep)
 	}

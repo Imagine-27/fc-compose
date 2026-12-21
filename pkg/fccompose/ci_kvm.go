@@ -92,6 +92,7 @@ type KVMFirecrackerSlotBackend struct {
 	VCPU           int64
 	MemMiB         int64
 	ScratchSizeMiB int64
+	ExportDir      string
 	Runner         HostCommandRunner
 	Prober         HealthProber
 	ReadyTimeout   time.Duration
@@ -393,6 +394,22 @@ func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlo
 	for _, vm := range vms {
 		if vm.stopFn != nil {
 			_ = vm.stopFn()
+		}
+	}
+	if strings.TrimSpace(b.ExportDir) != "" {
+		for _, n := range plan.Nodes {
+			if n.IsRunner && n.ScratchDrivePath != "" {
+				if _, err := os.Stat(n.ScratchDrivePath); err == nil {
+					mnt := filepath.Join(filepath.Dir(n.ScratchDrivePath), "export-mnt")
+					_ = os.MkdirAll(mnt, 0o755)
+					_ = os.MkdirAll(b.ExportDir, 0o755)
+					if b.Runner.Run(ctx, "mount", "-o", "loop,ro", n.ScratchDrivePath, mnt) == nil {
+						src := filepath.Join(mnt, "export")
+						_ = b.Runner.Run(ctx, "sh", "-c", fmt.Sprintf("[ ! -d %q ] || cp -a %q/. %q/", src, src, b.ExportDir))
+						_ = b.Runner.Run(ctx, "umount", mnt)
+					}
+				}
+			}
 		}
 	}
 	for _, n := range plan.Nodes {

@@ -90,6 +90,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciOnlyRepos := fs.String("only-repos", "", "Optional comma-separated owner/repo filter for ci-fleet")
 	ciWorkspace := fs.String("workspace", "", "Host workspace directory to stage into ephemeral scratch ext4 for ci-exec")
 	ciCmd := fs.String("cmd", "", "Shell command to execute inside ephemeral Alpine Firecracker microVM via virtio-vsock for ci-exec")
+	ciExportDir := fs.String("export-dir", "", "Optional host directory to harvest /scratch/export from ephemeral ext4 before teardown")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -284,6 +285,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		kvmBackend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, kpath, *vcpu, *memMiB)
 		if err == nil {
 			kvmBackend.ReadyTimeout = 180 * time.Second
+			kvmBackend.ExportDir = *ciExportDir
 			var exitCode int
 			res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
 			if err == nil && !*asJSON {
