@@ -318,9 +318,9 @@ func (b *KVMFirecrackerSlotBackend) waitSlotNodeReady(ctx context.Context, n CIS
 				Port: n.Port,
 			}
 			if n.Name == "postgres" {
-				spec.URL = fmt.Sprintf("postgres://postgres@%s:%d/app", n.GuestIP, n.Port)
+				spec.HealthURL = fmt.Sprintf("tcp://%s:%d", n.GuestIP, n.Port)
 			} else {
-				spec.URL = fmt.Sprintf("http://%s:%d/health", n.GuestIP, n.Port)
+				spec.HealthURL = fmt.Sprintf("http://%s:%d/health", n.GuestIP, n.Port)
 			}
 			if b.Prober.Probe(ctx, spec) == nil {
 				return nil

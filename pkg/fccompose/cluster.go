@@ -47,6 +47,9 @@ func (p NetHealthProber) Probe(ctx context.Context, spec ServiceSpec) error {
 		return fmt.Errorf("fccompose: health probe %s returned HTTP %d", spec.HealthURL, resp.StatusCode)
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", spec.Port)
+	if strings.HasPrefix(spec.HealthURL, "tcp://") {
+		addr = strings.TrimPrefix(spec.HealthURL, "tcp://")
+	}
 	d := net.Dialer{Timeout: 2 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {

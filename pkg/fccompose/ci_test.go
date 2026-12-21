@@ -897,4 +897,13 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if jobMatchesRepoLabels(nil, []string{"self-hosted"}) || jobMatchesRepoLabels([]string{"self-hosted"}, []string{"self-hosted", "missing-label"}) {
 		t.Fatal("expected unmatched labels to return false")
 	}
+	// Verify tcp:// HealthURL support in NetHealthProber
+	tcpLn, terr := net.Listen("tcp", "127.0.0.1:0")
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	defer func() { _ = tcpLn.Close() }()
+	if perr := (NetHealthProber{}).Probe(context.Background(), ServiceSpec{ID: 1, Name: "postgres", Port: 55432, HealthURL: "tcp://" + tcpLn.Addr().String()}); perr != nil {
+		t.Fatalf("expected tcp:// HealthURL probe to succeed: %v", perr)
+	}
 }
