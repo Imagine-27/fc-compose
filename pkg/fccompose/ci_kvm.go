@@ -490,7 +490,7 @@ func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jo
 		}
 		scratchMiB := backend.ScratchSizeMiB
 		if scratchMiB <= 0 {
-			scratchMiB = 2048
+			scratchMiB = 4096
 		}
 		f, err := os.OpenFile(runnerNode.ScratchDrivePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 		if err != nil {
