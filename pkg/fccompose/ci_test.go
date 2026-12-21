@@ -431,10 +431,14 @@ func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 		t.Fatal("expected open SSH inbound port to be rejected by GravitonMetalValid")
 	}
 
-	// Multi-repo label cutover table (#6)
+	// Multi-repo label cutover table (#6): 13 total repos (12 Linux Firecracker fleet + 1 macOS-flagged wayside)
 	cutover := DefaultRepoLabelCutover()
-	if len(cutover) != 11 {
-		t.Fatalf("expected 11 migrated repos from lucifer, got %d", len(cutover))
+	if len(cutover) != 13 {
+		t.Fatalf("expected 13 migrated repos from lucifer, got %d", len(cutover))
+	}
+	fleet := DefaultCodeRepoFleet()
+	if len(fleet) != 12 {
+		t.Fatalf("expected 12 Linux Firecracker code repos, got %d", len(fleet))
 	}
 	for _, row := range cutover {
 		if !strings.HasPrefix(row.RetiredHostRunner, "lucifer-") || row.TargetPool != "fc-compose-graviton-spot" {
@@ -615,5 +619,282 @@ func TestCIEdgeCasesAndErrorPaths(t *testing.T) {
 	co := NewClusterOrchestrator(DefaultConfig(t.TempDir()))
 	if co == nil || co.Orch == nil {
 		t.Fatal("expected non-nil ClusterOrchestrator")
+	}
+}
+
+type fakeHostCmdRunner struct {
+	cmds []string
+}
+
+func (f *fakeHostCmdRunner) Run(_ context.Context, name string, args ...string) error {
+	f.cmds = append(f.cmds, name+" "+strings.Join(args, " "))
+	return nil
+}
+
+func (f *fakeHostCmdRunner) StartDaemon(_ context.Context, logPath string, name string, args ...string) (int, func() error, error) {
+	f.cmds = append(f.cmds, name+" "+strings.Join(args, " "))
+	var content string
+	if strings.Contains(logPath, "migrate.log") {
+		content = "FC_MIGRATE_DONE slot=1\n"
+	} else if strings.Contains(logPath, "gh-runner.log") {
+		content = "FC_RUNNER_VSOCK_LISTENING cid=127 port=10443\n"
+		// Read exact Vsock.UDSPath from the generated Firecracker VM config JSON
+		vsockPath := strings.TrimSuffix(logPath, ".log") + ".vsock"
+		if len(args) > 0 {
+			if rawCfg, rerr := os.ReadFile(args[len(args)-1]); rerr == nil {
+				var vmCfg FirecrackerSlotVMConfig
+				if json.Unmarshal(rawCfg, &vmCfg) == nil && vmCfg.Vsock.UDSPath != "" {
+					vsockPath = vmCfg.Vsock.UDSPath
+				}
+			}
+		}
+		_ = os.Remove(vsockPath)
+		ln, err := net.Listen("unix", vsockPath)
+		if err == nil {
+			go func() {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					_ = ln.Close()
+					return
+				}
+				defer func() {
+					_ = conn.Close()
+					_ = ln.Close()
+				}()
+				buf := make([]byte, 4096)
+				n, _ := conn.Read(buf)
+				if strings.HasPrefix(string(buf[:n]), "CONNECT 10443\n") {
+					_, _ = conn.Write([]byte("OK 10443\n"))
+					n2, _ := conn.Read(buf)
+					var p JITRunnerPayload
+					_ = json.Unmarshal(bytes.TrimSpace(buf[:n2]), &p)
+					proof := GuestJITExecutionProof{
+						Slot:               p.Slot,
+						JobID:              p.JobID,
+						Repo:               p.Repo,
+						RunnerName:         p.RunnerName,
+						Labels:             p.Labels,
+						GuestIP:            "172.16.1.21",
+						GuestCID:           127,
+						VsockPort:          10443,
+						Ephemeral:          true,
+						TokenOnDisk:        false,
+						SiblingsVerified:   []string{"microvm-kernel", "postgres", "chain-node", "api"},
+						AllSiblingsHealthy: true,
+					}
+					raw, _ := json.Marshal(proof)
+					_, _ = conn.Write(append(raw, '\n'))
+				}
+			}()
+		}
+	}
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+	_ = os.WriteFile(logPath, []byte(content), 0o644)
+	return 4242, func() error { return nil }, nil
+}
+
+type alwaysHealthyProber struct{}
+
+func (alwaysHealthyProber) Probe(_ context.Context, _ ServiceSpec) error { return nil }
+
+type alwaysFailingProber struct{}
+
+func (alwaysFailingProber) Probe(_ context.Context, _ ServiceSpec) error {
+	return os.ErrDeadlineExceeded
+}
+
+func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
+	if _, err := NewKVMFirecrackerSlotBackend("", "", 1, 256); err == nil {
+		t.Fatal("expected empty kernelPath to fail")
+	}
+	if _, err := NewKVMFirecrackerSlotBackend("", "/vmlinux", 0, 256); err == nil {
+		t.Fatal("expected invalid vcpu=0 to fail")
+	}
+
+	tmp := t.TempDir()
+	golden := filepath.Join(tmp, "golden")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(golden, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, svc := range []string{"microvm-kernel", "postgres", "chain-node", "migrate", "api", "gh-runner"} {
+		if err := os.WriteFile(filepath.Join(golden, svc+".ext4"), []byte("ext4"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	kvm, err := NewKVMFirecrackerSlotBackend("/usr/local/bin/firecracker", "/tmp/vmlinux", 1, 128)
+	if err != nil {
+		t.Fatalf("NewKVMFirecrackerSlotBackend: %v", err)
+	}
+	fakeRunner := &fakeHostCmdRunner{}
+	kvm.Runner = fakeRunner
+	kvm.Prober = alwaysHealthyProber{}
+	kvm.ReadyTimeout = 2 * time.Second
+	kvm.PollInterval = 10 * time.Millisecond
+
+	rep, err := RunCISmokeE2E(context.Background(), kvm, 1, 55001, "LEGEND-Rail/legend", golden, work)
+	if err != nil {
+		t.Fatalf("RunCISmokeE2E: %v", err)
+	}
+	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 12 {
+		t.Fatalf("unexpected smoke report: %+v", rep)
+	}
+	if got := LabelsForRepo("jgrant27/chi-reclaim"); len(got) == 0 || got[len(got)-1] != "chi-reclaim-ci" {
+		t.Fatalf("unexpected LabelsForRepo(chi-reclaim): %v", got)
+	}
+	if got := LabelsForRepo("unknown/repo"); len(got) != 4 {
+		t.Fatalf("unexpected fallback LabelsForRepo: %v", got)
+	}
+
+	// InjectAndVerifyJIT guard checks (non-ephemeral, token_on_disk=true, siblings unhealthy)
+	if _, err := InjectAndVerifyJIT(context.Background(), "/tmp/none.sock", 10443, JITRunnerPayload{Ephemeral: false}); err == nil {
+		t.Fatal("expected non-ephemeral payload to fail JitDeliverySafe")
+	}
+	if _, err := InjectAndVerifyJIT(context.Background(), "/tmp/none-missing.sock", 10443, JITRunnerPayload{Ephemeral: true}); err == nil {
+		t.Fatal("expected missing socket dial error")
+	}
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"bad-handshake", "ERR no\n"},
+		{"token-on-disk", "OK 10443\n" + `{"token_on_disk":true,"all_siblings_healthy":true}` + "\n"},
+		{"unhealthy-siblings", "OK 10443\n" + `{"token_on_disk":false,"all_siblings_healthy":false}` + "\n"},
+	} {
+		sp := filepath.Join("/tmp", "fc-inj-"+tc.name+".sock")
+		_ = os.Remove(sp)
+		sln, lerr := net.Listen("unix", sp)
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		replyStr := tc.reply
+		go func() {
+			defer func() {
+				_ = sln.Close()
+				_ = os.Remove(sp)
+			}()
+			c, aerr := sln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+			buf := make([]byte, 512)
+			_, _ = c.Read(buf)
+			lines := strings.SplitAfterN(replyStr, "\n", 2)
+			_, _ = c.Write([]byte(lines[0]))
+			if len(lines) == 2 && strings.HasPrefix(lines[0], "OK ") {
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte(lines[1]))
+			}
+		}()
+		tctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, jerr := InjectAndVerifyJIT(tctx, sp, 10443, JITRunnerPayload{Ephemeral: true})
+		cancel()
+		if jerr == nil {
+			t.Fatalf("expected %s to fail InjectAndVerifyJIT", tc.name)
+		}
+	}
+
+	// ExecHostCommandRunner & BootSlot error paths
+	execR := ExecHostCommandRunner{}
+	if err := execR.Run(context.Background(), "true"); err != nil {
+		t.Fatalf("ExecHostCommandRunner.Run(true): %v", err)
+	}
+	if err := execR.Run(context.Background(), "false"); err == nil {
+		t.Fatal("expected ExecHostCommandRunner.Run(false) to fail")
+	}
+	pid, stopDaemon, derr := execR.StartDaemon(context.Background(), filepath.Join(tmp, "sleep.log"), "sleep", "5")
+	if derr != nil || pid <= 0 {
+		t.Fatalf("StartDaemon(sleep): pid=%d err=%v", pid, derr)
+	}
+	_ = stopDaemon()
+
+	// Missing golden rootfs must fail cleanly in BootSlot
+	if _, err := RunCISmokeE2E(context.Background(), kvm, 1, 55002, "LEGEND-Rail/legend", filepath.Join(tmp, "missing-golden"), work); err == nil {
+		t.Fatal("expected missing golden rootfs to fail")
+	}
+	// Invalid slot & readiness timeout paths
+	if err := kvm.BootSlot(context.Background(), CISlotPlan{Slot: 0}, JITRunnerPayload{Ephemeral: true}); err == nil {
+		t.Fatal("expected invalid slot 0 to fail BootSlot")
+	}
+	timeoutKVM, _ := NewKVMFirecrackerSlotBackend("", "/tmp/vmlinux", 1, 128)
+	timeoutKVM.Runner = &fakeHostCmdRunner{}
+	timeoutKVM.Prober = alwaysFailingProber{}
+	timeoutKVM.ReadyTimeout = 15 * time.Millisecond
+	timeoutKVM.PollInterval = 5 * time.Millisecond
+	if _, err := RunCISmokeE2E(context.Background(), timeoutKVM, 1, 55003, "jgrant27/fc-compose", golden, work); err == nil {
+		t.Fatal("expected unprobed microVM to hit ReadyTimeout and tear down")
+	}
+
+	// MultiRepoFleetPoller outbound zero-inbound polling across multiple repos
+	if _, err := NewMultiRepoFleetPoller("", 4, golden, work, nil, nil); err == nil {
+		t.Fatal("expected empty token to fail")
+	}
+	ghFleet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/actions/runs") && strings.Contains(r.URL.Path, "LEGEND-Rail/legend"):
+			_, _ = w.Write([]byte(`{"workflow_runs":[{"id":901}]}`))
+		case strings.HasSuffix(r.URL.Path, "/actions/runs/901/jobs"):
+			_, _ = w.Write([]byte(`{"jobs":[{"id":7701,"name":"prove","status":"queued","labels":["self-hosted","legend-ci"]},{"id":7702,"name":"ios","status":"queued","labels":["self-hosted","macOS","legend-ci"]}]}`))
+		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
+			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
+		case strings.HasSuffix(r.URL.Path, "/actions/runners/generate-jitconfig"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"encoded_jit_config":"FLEET_JIT_TOKEN"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghFleet.Close()
+
+	fb := &fakeSlotBackend{}
+	minter := GitHubRESTJITMinter{BaseURL: ghFleet.URL, Token: "ghs_fleet", Client: ghFleet.Client()}
+	poller, err := NewMultiRepoFleetPoller("ghs_fleet", 4, golden, work, minter, fb)
+	if err != nil {
+		t.Fatalf("NewMultiRepoFleetPoller: %v", err)
+	}
+	poller.BaseURL = ghFleet.URL
+	poller.Client = ghFleet.Client()
+
+	booted, err := poller.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if len(booted) != 1 || booted[0].Repo != "LEGEND-Rail/legend" || booted[0].JobID != 7701 {
+		t.Fatalf("expected exactly 1 Linux legend-ci job booted (macOS skipped), got %+v", booted)
+	}
+	// Second PollOnce must skip already-dispatched job 7701
+	booted2, err := poller.PollOnce(context.Background())
+	if err != nil || len(booted2) != 0 {
+		t.Fatalf("expected 0 duplicate dispatches, got %+v err=%v", booted2, err)
+	}
+	// Poller invalid maxSlots, busy slot cap, & HTTP error propagation
+	if _, err := NewMultiRepoFleetPoller("ghs_fleet", 99, golden, work, nil, nil); err == nil {
+		t.Fatal("expected invalid maxSlots=99 to fail")
+	}
+	poller1, _ := NewMultiRepoFleetPoller("ghs_fleet", 1, golden, work, GitHubRESTJITMinter{BaseURL: "http://127.0.0.1:1", Token: "t"}, fb)
+	poller1.BaseURL = ghFleet.URL
+	poller1.Client = ghFleet.Client()
+	if _, err := poller1.PollOnce(context.Background()); err == nil {
+		t.Fatal("expected minter failure to release slot and return error")
+	}
+	_, _ = poller1.Allocator.Acquire(1111, "jgrant27/goast", time.Now())
+	poller1.Minter = minter
+	if busyBooted, err := poller1.PollOnce(context.Background()); err != nil || len(busyBooted) != 0 {
+		t.Fatalf("expected busy 1-slot poller to defer queued jobs cleanly: booted=%+v err=%v", busyBooted, err)
+	}
+	poller1.Allocator.Release(1111, time.Now())
+	fb.bootErr = os.ErrPermission
+	if _, err := poller1.PollOnce(context.Background()); err == nil {
+		t.Fatal("expected backend boot error in PollOnce to release slot and return error")
+	}
+	fb.bootErr = nil
+	poller.BaseURL = "http://127.0.0.1:1"
+	if _, err := poller.PollOnce(context.Background()); err == nil {
+		t.Fatal("expected unreachable BaseURL to return error")
+	}
+	if jobMatchesRepoLabels(nil, []string{"self-hosted"}) || jobMatchesRepoLabels([]string{"self-hosted"}, []string{"self-hosted", "missing-label"}) {
+		t.Fatal("expected unmatched labels to return false")
 	}
 }

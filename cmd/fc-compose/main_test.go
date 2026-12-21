@@ -108,6 +108,18 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("ci-cutover failed (%d): %s", code, out.String())
 	}
 	out.Reset()
+	if code := run([]string{"ci-fleet"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"zero-inbound-https-poller"`) {
+		t.Fatalf("ci-fleet failed (%d): %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"ci-fleet", "-poll-once", "-github-token", ""}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-fleet -poll-once without token to exit 1, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"ci-smoke", "-vcpu", "0"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-smoke with vcpu=0 to exit 1, got %d", code)
+	}
+	out.Reset()
 	if code := run([]string{"ci-daemon", "-webhook-secret", ""}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected ci-daemon without webhook secret to exit 1, got %d", code)
 	}

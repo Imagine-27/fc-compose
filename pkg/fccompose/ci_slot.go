@@ -143,6 +143,10 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 		if isRunner {
 			hasRunner = true
 		}
+		vsockPath := filepath.Join(slotDir, fmt.Sprintf("%s.vsock", s.Name))
+		if len(vsockPath) > 90 {
+			vsockPath = filepath.Join("/tmp", fmt.Sprintf("fc-s%02d-j%d-%s.vsock", slot, jobID, s.Name))
+		}
 		nodes = append(nodes, CISlotNode{
 			ServiceID:        s.ID,
 			Name:             s.Name,
@@ -153,7 +157,7 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 			TAPDevice:        tap,
 			GuestMAC:         mac,
 			GuestCID:         cid,
-			VsockPath:        filepath.Join(slotDir, fmt.Sprintf("%s.vsock", s.Name)),
+			VsockPath:        vsockPath,
 			GoldenRootfsPath: filepath.Join(goldenDir, fmt.Sprintf("%s.ext4", s.Name)),
 			ScratchDrivePath: filepath.Join(slotDir, fmt.Sprintf("%s-scratch.ext4", s.Name)),
 			VMConfigPath:     filepath.Join(slotDir, fmt.Sprintf("vm-%s.json", s.Name)),
@@ -306,8 +310,8 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 		var cfg FirecrackerSlotVMConfig
 		cfg.BootSource.KernelImagePath = kernelPath
 		cfg.BootSource.BootArgs = fmt.Sprintf(
-			"console=ttyS0 reboot=k panic=1 pci=off fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1",
-			plan.Slot, n.Name, n.GuestIP, plan.Slot,
+			"console=ttyS0 console=ttyAMA0 reboot=k panic=1 pci=off init=/sbin/fc-init fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1 fc.port=%d fc.cid=%d",
+			plan.Slot, n.Name, n.GuestIP, plan.Slot, n.Port, n.GuestCID,
 		)
 		cfg.Drives = []FirecrackerDrive{
 			{DriveID: "rootfs", PathOnHost: n.GoldenRootfsPath, IsRootDevice: true, IsReadOnly: true},

@@ -48,7 +48,7 @@ func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status|ci-plan|ci-cfn|ci-cutover|ci-daemon> [flags]")
+		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status|ci-plan|ci-cfn|ci-cutover|ci-fleet|ci-smoke|ci-daemon> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -81,6 +81,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciSecret := fs.String("webhook-secret", os.Getenv("FC_CI_WEBHOOK_SECRET"), "GitHub webhook HMAC secret")
 	ciToken := fs.String("github-token", os.Getenv("FC_CI_GITHUB_TOKEN"), "GitHub token for generate-jitconfig")
 	ciLabels := fs.String("labels", strings.Join(defSpot.RunnerLabels, ","), "Comma-separated runner labels accepted by ci-daemon")
+	ciFCBin := fs.String("fc-bin", "firecracker", "Path to firecracker VMM binary for ci-smoke / ci-fleet")
+	ciKernelPath := fs.String("kernel-path", "", "Path to guest vmlinux kernel image for ci-smoke / ci-fleet")
+	ciGoldenDir := fs.String("golden-dir", "", "Directory containing read-only golden .ext4 rootfs images")
+	ciPollOnce := fs.Bool("poll-once", false, "Run a single outbound multi-repo queue poll cycle in ci-fleet")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -178,6 +182,47 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	case "ci-cutover":
 		res = fccompose.DefaultRepoLabelCutover()
+	case "ci-fleet":
+		fleet := fccompose.DefaultCodeRepoFleet()
+		if !*ciPollOnce {
+			res = map[string]any{
+				"mode":                "zero-inbound-https-poller",
+				"inbound_ports":       0,
+				"linux_code_repos":    len(fleet),
+				"max_concurrent_vms":  *ciMaxSlots * 6,
+				"fleet_repositories":  fleet,
+			}
+			break
+		}
+		golden := *ciGoldenDir
+		if golden == "" {
+			golden = filepath.Join(*buildDir, "golden")
+		}
+		var backend fccompose.SlotLifecycleBackend
+		if *ciKernelPath != "" {
+			backend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, *ciKernelPath, *vcpu, *memMiB)
+		}
+		if err == nil {
+			var poller *fccompose.MultiRepoFleetPoller
+			poller, err = fccompose.NewMultiRepoFleetPoller(*ciToken, *ciMaxSlots, golden, filepath.Join(*buildDir, "ci-work"), nil, backend)
+			if err == nil {
+				res, err = poller.PollOnce(context.Background())
+			}
+		}
+	case "ci-smoke":
+		golden := *ciGoldenDir
+		if golden == "" {
+			golden = filepath.Join(*buildDir, "golden")
+		}
+		kpath := *ciKernelPath
+		if kpath == "" {
+			kpath = filepath.Join(*kernelDir, "vmlinux")
+		}
+		var kvmBackend *fccompose.KVMFirecrackerSlotBackend
+		kvmBackend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, kpath, *vcpu, *memMiB)
+		if err == nil {
+			res, err = fccompose.RunCISmokeE2E(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir)
+		}
 	case "ci-daemon":
 		labelMap := make(map[string]bool)
 		for _, l := range splitCSV(*ciLabels) {

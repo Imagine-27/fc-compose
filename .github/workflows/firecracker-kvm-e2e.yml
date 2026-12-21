@@ -1,0 +1,87 @@
+name: Firecracker KVM Multi-MicroVM CI E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  firecracker-kvm-slot-e2e:
+    name: Live 6-MicroVM Firecracker v1.19.0 /dev/kvm + virtio-vsock JIT E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Verify hardware /dev/kvm & fetch SHA-256-pinned AWS Firecracker v1.19.0 + Linux 6.1 kernel
+        run: |
+          set -euo pipefail
+          [ -c /dev/kvm ] || { echo "FATAL: /dev/kvm device not available"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          mkdir -p /tmp/fc-e2e/{bin,kernel,golden,work,rootfs/sbin}
+
+          curl -fsSL -o /tmp/fc-e2e/fc.tgz \
+            https://github.com/firecracker-microvm/firecracker/releases/download/v1.19.0/firecracker-v1.19.0-x86_64.tgz
+          echo "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a  /tmp/fc-e2e/fc.tgz" | sha256sum -c -
+          tar -xzf /tmp/fc-e2e/fc.tgz -C /tmp/fc-e2e/bin --strip-components=1
+          mv /tmp/fc-e2e/bin/firecracker-v1.19.0-x86_64 /tmp/fc-e2e/bin/firecracker
+          chmod +x /tmp/fc-e2e/bin/firecracker
+          /tmp/fc-e2e/bin/firecracker --version
+
+          curl -fsSL -o /tmp/fc-e2e/kernel/vmlinux \
+            https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.11/x86_64/vmlinux-6.1.102
+
+      - name: Build zero-dependency static guest PID 1 (/sbin/fc-init), golden .ext4 images, & fc-compose
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" \
+            -o /tmp/fc-e2e/rootfs/sbin/fc-init ./cmd/fc-guest-init
+          chmod +x /tmp/fc-e2e/rootfs/sbin/fc-init
+
+          truncate -s 32M /tmp/fc-e2e/base.ext4
+          mkfs.ext4 -F -q -d /tmp/fc-e2e/rootfs /tmp/fc-e2e/base.ext4
+          for svc in microvm-kernel postgres chain-node migrate api gh-runner; do
+            cp /tmp/fc-e2e/base.ext4 "/tmp/fc-e2e/golden/${svc}.ext4"
+          done
+
+          go build -o /tmp/fc-e2e/bin/fc-compose ./cmd/fc-compose
+
+      - name: Boot Slot #1 (fcbr1 172.16.1.0/24 · LEGEND-Rail/legend) — 6 KVM MicroVMs + virtio-vsock 10443 JIT Proof
+        run: |
+          set -euo pipefail
+          sudo sysctl -w net.ipv4.ip_forward=1
+          sudo /tmp/fc-e2e/bin/fc-compose ci-smoke \
+            -slot 1 \
+            -job-id 42001 \
+            -repo LEGEND-Rail/legend \
+            -fc-bin /tmp/fc-e2e/bin/firecracker \
+            -kernel-path /tmp/fc-e2e/kernel/vmlinux \
+            -golden-dir /tmp/fc-e2e/golden \
+            -build-dir /tmp/fc-e2e/work \
+            -vcpu 1 \
+            -mem-mib 128
+
+      - name: Boot Slot #2 (fcbr2 172.16.2.0/24 · jgrant27/goast) & Verify 12-Repo Fleet + Zero Leaked VMMs
+        run: |
+          set -euo pipefail
+          sudo /tmp/fc-e2e/bin/fc-compose ci-smoke \
+            -slot 2 \
+            -job-id 42002 \
+            -repo jgrant27/goast \
+            -fc-bin /tmp/fc-e2e/bin/firecracker \
+            -kernel-path /tmp/fc-e2e/kernel/vmlinux \
+            -golden-dir /tmp/fc-e2e/golden \
+            -build-dir /tmp/fc-e2e/work \
+            -vcpu 1 \
+            -mem-mib 128
+
+          /tmp/fc-e2e/bin/fc-compose ci-fleet
+          if pgrep -a firecracker; then
+            echo "FATAL: leaked firecracker VMM process detected after teardown"
+            exit 1
+          fi
+          echo "Verified: 12/12 real AWS Firecracker v1.19.0 microVMs booted across fcbr1+fcbr2, proved virtio-vsock JIT + sibling DAG, and tore down to 0 processes."

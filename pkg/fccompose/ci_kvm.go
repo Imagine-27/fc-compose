@@ -1,0 +1,633 @@
+package fccompose
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// GuestJITExecutionProof is returned in RAM over virtio-vsock port 10443 by the ephemeral gh-runner microVM (#2, #3).
+type GuestJITExecutionProof struct {
+	Slot               int64    `json:"slot"`
+	JobID              int64    `json:"job_id"`
+	Repo               string   `json:"repo"`
+	RunnerName         string   `json:"runner_name"`
+	Labels             []string `json:"labels"`
+	GuestIP            string   `json:"guest_ip"`
+	GuestCID           int64    `json:"guest_cid"`
+	VsockPort          uint32   `json:"vsock_port"`
+	Ephemeral          bool     `json:"ephemeral"`
+	TokenOnDisk        bool     `json:"token_on_disk"`
+	SiblingsVerified   []string `json:"siblings_verified"`
+	AllSiblingsHealthy bool     `json:"all_siblings_healthy"`
+}
+
+// HostCommandRunner abstracts host network/VMM commands (ip, iptables, firecracker) for deterministic testing.
+type HostCommandRunner interface {
+	Run(ctx context.Context, name string, args ...string) error
+	StartDaemon(ctx context.Context, logPath string, name string, args ...string) (int, func() error, error)
+}
+
+// ExecHostCommandRunner executes real Linux KVM ip/iptables/firecracker binaries.
+type ExecHostCommandRunner struct{}
+
+func (ExecHostCommandRunner) Run(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (ExecHostCommandRunner) StartDaemon(_ context.Context, logPath string, name string, args ...string) (int, func() error, error) {
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return 0, nil, err
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, nil, err
+	}
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return 0, nil, err
+	}
+	pid := cmd.Process.Pid
+	stopFn := func() error {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		_ = logFile.Close()
+		return nil
+	}
+	return pid, stopFn, nil
+}
+
+type runningSlotVM struct {
+	node   CISlotNode
+	pid    int
+	log    string
+	stopFn func() error
+}
+
+// KVMFirecrackerSlotBackend boots real multi-microVM CI job slots on Linux /dev/kvm (#1, #2, #3).
+type KVMFirecrackerSlotBackend struct {
+	FirecrackerBin string
+	KernelPath     string
+	VCPU           int64
+	MemMiB         int64
+	Runner         HostCommandRunner
+	Prober         HealthProber
+	ReadyTimeout   time.Duration
+	PollInterval   time.Duration
+
+	mu         sync.Mutex
+	activeVMs  map[int64][]runningSlotVM
+	lastProofs map[int64]GuestJITExecutionProof
+}
+
+// NewKVMFirecrackerSlotBackend constructs a Linux /dev/kvm multi-microVM slot backend.
+func NewKVMFirecrackerSlotBackend(fcBin, kernelPath string, vcpu, memMiB int64) (*KVMFirecrackerSlotBackend, error) {
+	if strings.TrimSpace(fcBin) == "" {
+		fcBin = "firecracker"
+	}
+	if strings.TrimSpace(kernelPath) == "" {
+		return nil, errors.New("fccompose: kernelPath is required for KVMFirecrackerSlotBackend")
+	}
+	if !VmConfigValid(vcpu, memMiB, 3) {
+		return nil, fmt.Errorf("fccompose: invalid KVM slot VM config (vcpu=%d mem_mib=%d)", vcpu, memMiB)
+	}
+	return &KVMFirecrackerSlotBackend{
+		FirecrackerBin: fcBin,
+		KernelPath:     kernelPath,
+		VCPU:           vcpu,
+		MemMiB:         memMiB,
+		Runner:         ExecHostCommandRunner{},
+		Prober:         NetHealthProber{},
+		ReadyTimeout:   15 * time.Second,
+		PollInterval:   75 * time.Millisecond,
+		activeVMs:      make(map[int64][]runningSlotVM),
+		lastProofs:     make(map[int64]GuestJITExecutionProof),
+	}, nil
+}
+
+// LastProof returns the most recent verified GuestJITExecutionProof for a slot.
+func (b *KVMFirecrackerSlotBackend) LastProof(slot int64) (GuestJITExecutionProof, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.lastProofs[slot]
+	return p, ok
+}
+
+// InjectAndVerifyJIT streams JITRunnerPayload over Firecracker virtio-vsock and reads GuestJITExecutionProof (#2).
+func InjectAndVerifyJIT(ctx context.Context, vsockUDSPath string, guestPort uint32, payload JITRunnerPayload) (GuestJITExecutionProof, error) {
+	if !JitDeliverySafe(true, payload.Ephemeral, true, false) {
+		return GuestJITExecutionProof{}, errors.New("fccompose: JitDeliverySafe refused JIT token delivery")
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", vsockUDSPath)
+	if err != nil {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: dial vsock %s: %w", vsockUDSPath, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT %d\n", guestPort); err != nil {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: vsock CONNECT %d: %w", guestPort, err)
+	}
+	rd := bufio.NewReader(conn)
+	okLine, err := rd.ReadString('\n')
+	if err != nil || !strings.HasPrefix(okLine, "OK ") {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: vsock handshake rejected (%q, err=%v)", strings.TrimSpace(okLine), err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return GuestJITExecutionProof{}, err
+	}
+	if _, err := conn.Write(append(raw, '\n')); err != nil {
+		return GuestJITExecutionProof{}, err
+	}
+	proofLine, err := rd.ReadBytes('\n')
+	if err != nil && len(proofLine) == 0 {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: read guest JIT proof: %w", err)
+	}
+	var proof GuestJITExecutionProof
+	if err := json.Unmarshal(bytes.TrimSpace(proofLine), &proof); err != nil {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: decode guest JIT proof: %w", err)
+	}
+	if proof.TokenOnDisk {
+		return GuestJITExecutionProof{}, errors.New("fccompose: guest reported JIT token written to disk (violates JitDeliverySafe)")
+	}
+	if !proof.AllSiblingsHealthy {
+		return GuestJITExecutionProof{}, fmt.Errorf("fccompose: guest runner sibling DAG check failed (verified=%v)", proof.SiblingsVerified)
+	}
+	return proof, nil
+}
+
+// BootSlot sets up fcbr<slot>, boots all microVMs layer-by-layer, and injects --jitconfig over virtio-vsock.
+func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPlan, payload JITRunnerPayload) error {
+	if !SlotValid(plan.Slot) {
+		return fmt.Errorf("fccompose: invalid slot %d", plan.Slot)
+	}
+	if err := WriteSlotVMConfigs(plan, b.KernelPath, b.VCPU, b.MemMiB); err != nil {
+		return err
+	}
+	// Create sparse ephemeral scratch block files + ensure golden rootfs exists
+	for _, n := range plan.Nodes {
+		if _, err := os.Stat(n.GoldenRootfsPath); err != nil {
+			return fmt.Errorf("fccompose: missing golden rootfs %s: %w", n.GoldenRootfsPath, err)
+		}
+		_ = os.Remove(n.VsockPath)
+		f, err := os.OpenFile(n.ScratchDrivePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		_ = f.Truncate(16 << 20) // 16 MiB sparse scratch drive
+		_ = f.Close()
+	}
+
+	// 1. Setup isolated bridge fcbr<slot> + iptables cross-slot & IMDS block (#1)
+	_ = b.Runner.Run(ctx, "ip", "link", "del", plan.BridgeName)
+	if err := b.Runner.Run(ctx, "ip", "link", "add", "name", plan.BridgeName, "type", "bridge"); err != nil {
+		return err
+	}
+	if err := b.Runner.Run(ctx, "ip", "addr", "add", plan.BridgeGatewayCIDR, "dev", plan.BridgeName); err != nil {
+		return err
+	}
+	if err := b.Runner.Run(ctx, "ip", "link", "set", plan.BridgeName, "up"); err != nil {
+		return err
+	}
+	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
+	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
+
+	for _, n := range plan.Nodes {
+		_ = b.Runner.Run(ctx, "ip", "link", "del", n.TAPDevice)
+		if err := b.Runner.Run(ctx, "ip", "tuntap", "add", "dev", n.TAPDevice, "mode", "tap"); err != nil {
+			_ = b.TeardownSlot(context.Background(), plan)
+			return err
+		}
+		if err := b.Runner.Run(ctx, "ip", "link", "set", n.TAPDevice, "master", plan.BridgeName); err != nil {
+			_ = b.TeardownSlot(context.Background(), plan)
+			return err
+		}
+		if err := b.Runner.Run(ctx, "ip", "link", "set", n.TAPDevice, "up"); err != nil {
+			_ = b.TeardownSlot(context.Background(), plan)
+			return err
+		}
+	}
+
+	// 2. Boot microVMs strictly layer-by-layer (L0 -> L1 -> L2 -> L3 -> L4) (#3)
+	healthyLayer := int64(-1)
+	for layer := int64(0); layer <= 4; layer++ {
+		var layerNodes []CISlotNode
+		for _, n := range plan.Nodes {
+			if n.Layer == layer {
+				layerNodes = append(layerNodes, n)
+			}
+		}
+		for _, n := range layerNodes {
+			if !CanBootInLayer(n.ServiceID, healthyLayer) {
+				_ = b.TeardownSlot(context.Background(), plan)
+				return fmt.Errorf("fccompose: CanBootInLayer refused %s (layer=%d healthy=%d)", n.Name, n.Layer, healthyLayer)
+			}
+			logPath := filepath.Join(filepath.Dir(n.VMConfigPath), fmt.Sprintf("%s.log", n.Name))
+			pid, stopFn, err := b.Runner.StartDaemon(ctx, logPath, b.FirecrackerBin, "--no-api", "--config-file", n.VMConfigPath)
+			if err != nil {
+				_ = b.TeardownSlot(context.Background(), plan)
+				return fmt.Errorf("fccompose: boot microVM %s: %w", n.Name, err)
+			}
+			b.mu.Lock()
+			b.activeVMs[plan.Slot] = append(b.activeVMs[plan.Slot], runningSlotVM{
+				node:   n,
+				pid:    pid,
+				log:    logPath,
+				stopFn: stopFn,
+			})
+			b.mu.Unlock()
+		}
+		for _, n := range layerNodes {
+			logPath := filepath.Join(filepath.Dir(n.VMConfigPath), fmt.Sprintf("%s.log", n.Name))
+			if err := b.waitSlotNodeReady(ctx, n, logPath); err != nil {
+				_ = b.TeardownSlot(context.Background(), plan)
+				return err
+			}
+		}
+		healthyLayer = layer
+	}
+
+	// 3. Stream ephemeral --jitconfig over virtio-vsock port 10443 & verify cross-VM sibling mesh (#2)
+	var runnerNode CISlotNode
+	for _, n := range plan.Nodes {
+		if n.IsRunner {
+			runnerNode = n
+			break
+		}
+	}
+	proof, err := InjectAndVerifyJIT(ctx, runnerNode.VsockPath, 10443, payload)
+	if err != nil {
+		_ = b.TeardownSlot(context.Background(), plan)
+		return err
+	}
+	b.mu.Lock()
+	b.lastProofs[plan.Slot] = proof
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *KVMFirecrackerSlotBackend) waitSlotNodeReady(ctx context.Context, n CISlotNode, logPath string) error {
+	deadline := time.Now().Add(b.ReadyTimeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if n.IsRunner {
+			raw, _ := os.ReadFile(logPath)
+			if _, statErr := os.Stat(n.VsockPath); statErr == nil && strings.Contains(string(raw), "FC_RUNNER_VSOCK_LISTENING") {
+				return nil
+			}
+		} else if n.Port == 0 {
+			raw, _ := os.ReadFile(logPath)
+			if strings.Contains(string(raw), "FC_MIGRATE_DONE") {
+				return nil
+			}
+		} else {
+			spec := ServiceSpec{
+				ID:   n.ServiceID,
+				Name: n.Name,
+				Port: n.Port,
+			}
+			if n.Name == "postgres" {
+				spec.URL = fmt.Sprintf("postgres://postgres@%s:%d/app", n.GuestIP, n.Port)
+			} else {
+				spec.URL = fmt.Sprintf("http://%s:%d/health", n.GuestIP, n.Port)
+			}
+			if b.Prober.Probe(ctx, spec) == nil {
+				return nil
+			}
+		}
+		time.Sleep(b.PollInterval)
+	}
+	raw, _ := os.ReadFile(logPath)
+	return fmt.Errorf("fccompose: microVM %s (%s) timed out waiting for readiness; console:\n%s", n.Name, n.GuestIP, string(raw))
+}
+
+// TeardownSlot stops every microVM in exact reverse-DAG order (L4 -> L0) and wipes bridge, TAPs, and scratch files.
+func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlotPlan) error {
+	b.mu.Lock()
+	vms := append([]runningSlotVM(nil), b.activeVMs[plan.Slot]...)
+	delete(b.activeVMs, plan.Slot)
+	b.mu.Unlock()
+
+	sort.SliceStable(vms, func(i, j int) bool {
+		if vms[i].node.Layer != vms[j].node.Layer {
+			return TeardownPrecedes(vms[i].node.ServiceID, vms[j].node.ServiceID)
+		}
+		return vms[i].node.ServiceID > vms[j].node.ServiceID
+	})
+	for _, vm := range vms {
+		if vm.stopFn != nil {
+			_ = vm.stopFn()
+		}
+	}
+	for _, n := range plan.Nodes {
+		_ = b.Runner.Run(ctx, "ip", "link", "del", n.TAPDevice)
+	}
+	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
+	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
+	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
+	_ = b.Runner.Run(ctx, "ip", "link", "del", plan.BridgeName)
+	return WipeSlotEphemeralArtifacts(plan)
+}
+
+// CISmokeReport summarizes a full live multi-microVM Firecracker /dev/kvm CI slot boot + vsock JIT verification.
+type CISmokeReport struct {
+	Slot         int64                  `json:"slot"`
+	Bridge       string                 `json:"bridge"`
+	Subnet       string                 `json:"subnet"`
+	MicroVMCount int                    `json:"microvm_count"`
+	BootDuration string                 `json:"boot_duration"`
+	Proof        GuestJITExecutionProof `json:"guest_jit_proof"`
+	FleetRepos   int                    `json:"fleet_repos_configured"`
+	TornDown     bool                   `json:"torn_down_cleanly"`
+}
+
+// RunCISmokeE2E boots a full 6-microVM CI job slot, proves virtio-vsock JIT delivery + sibling mesh, and tears down.
+func RunCISmokeE2E(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo string, goldenDir, workDir string) (CISmokeReport, error) {
+	labels := LabelsForRepo(repo)
+	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, CITopology())
+	if err != nil {
+		return CISmokeReport{}, err
+	}
+	t0 := time.Now()
+	payload := JITRunnerPayload{
+		Slot:             slot,
+		JobID:            jobID,
+		Repo:             repo,
+		RunnerName:       fmt.Sprintf("fc-graviton-s%02d-job-%d", slot, jobID),
+		Labels:           labels,
+		EncodedJITConfig: "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN",
+		Ephemeral:        true,
+	}
+	if err := backend.BootSlot(ctx, plan, payload); err != nil {
+		return CISmokeReport{}, err
+	}
+	bootDur := time.Since(t0).Round(time.Millisecond)
+	proof, _ := backend.LastProof(slot)
+	if err := backend.TeardownSlot(ctx, plan); err != nil {
+		return CISmokeReport{}, err
+	}
+	return CISmokeReport{
+		Slot:         slot,
+		Bridge:       plan.BridgeName,
+		Subnet:       plan.SubnetCIDR,
+		MicroVMCount: len(plan.Nodes),
+		BootDuration: bootDur.String(),
+		Proof:        proof,
+		FleetRepos:   len(DefaultCodeRepoFleet()),
+		TornDown:     true,
+	}, nil
+}
+
+// DefaultCodeRepoFleet returns all Linux/Firecracker-compatible code repositories from DefaultRepoLabelCutover (#6).
+func DefaultCodeRepoFleet() []RepoLabelMapping {
+	var out []RepoLabelMapping
+	for _, m := range DefaultRepoLabelCutover() {
+		if !m.RequiresMacOSHost {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// LabelsForRepo returns the exact JIT runner label set for any configured code repo (or defaults if unlisted).
+func LabelsForRepo(repo string) []string {
+	for _, m := range DefaultRepoLabelCutover() {
+		if strings.EqualFold(m.Repo, strings.TrimSpace(repo)) {
+			if len(m.JITRunnerLabels) > 0 {
+				return append([]string(nil), m.JITRunnerLabels...)
+			}
+			return append([]string(nil), m.RunsOnLabels...)
+		}
+	}
+	return []string{"self-hosted", "linux", "arm64", "fc-graviton"}
+}
+
+// QueuedWorkflowJob represents a queued GitHub Actions workflow job discovered via zero-inbound outbound polling.
+type QueuedWorkflowJob struct {
+	Repo   string   `json:"repo"`
+	RunID  int64    `json:"run_id"`
+	JobID  int64    `json:"job_id"`
+	Name   string   `json:"name"`
+	Labels []string `json:"labels"`
+}
+
+// MultiRepoFleetPoller polls all configured code repositories over outbound HTTPS (0 inbound ports — GravitonMetalValid).
+type MultiRepoFleetPoller struct {
+	BaseURL   string
+	Token     string
+	Repos     []RepoLabelMapping
+	Allocator *SlotAllocator
+	Minter    JITConfigMinter
+	Backend   SlotLifecycleBackend
+	GoldenDir string
+	WorkDir   string
+	Client    *http.Client
+	Now       func() time.Time
+
+	mu         sync.Mutex
+	dispatched map[int64]CISlotPlan
+}
+
+// NewMultiRepoFleetPoller constructs a zero-inbound multi-repo GitHub Actions queue poller across all code repos.
+func NewMultiRepoFleetPoller(token string, maxSlots int64, goldenDir, workDir string, minter JITConfigMinter, backend SlotLifecycleBackend) (*MultiRepoFleetPoller, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("fccompose: GitHub token is required for MultiRepoFleetPoller")
+	}
+	alloc, err := NewSlotAllocator(maxSlots)
+	if err != nil {
+		return nil, err
+	}
+	if minter == nil {
+		minter = GitHubRESTJITMinter{Token: token}
+	}
+	return &MultiRepoFleetPoller{
+		BaseURL:    "https://api.github.com",
+		Token:      token,
+		Repos:      DefaultCodeRepoFleet(),
+		Allocator:  alloc,
+		Minter:     minter,
+		Backend:    backend,
+		GoldenDir:  goldenDir,
+		WorkDir:    workDir,
+		Client:     &http.Client{Timeout: 10 * time.Second},
+		Now:        func() time.Time { return time.Now().UTC() },
+		dispatched: make(map[int64]CISlotPlan),
+	}, nil
+}
+
+// PollOnce scans every configured code repo for queued self-hosted jobs and boots isolated Firecracker slots.
+func (p *MultiRepoFleetPoller) PollOnce(ctx context.Context) ([]CISlotPlan, error) {
+	var booted []CISlotPlan
+	for _, repoCfg := range p.Repos {
+		jobs, err := p.fetchQueuedJobs(ctx, repoCfg.Repo)
+		if err != nil {
+			return booted, err
+		}
+		for _, job := range jobs {
+			if !jobMatchesRepoLabels(job.Labels, repoCfg.RunsOnLabels) {
+				continue
+			}
+			p.mu.Lock()
+			_, already := p.dispatched[job.JobID]
+			p.mu.Unlock()
+			if already {
+				continue
+			}
+			slot, err := p.Allocator.Acquire(job.JobID, repoCfg.Repo, p.Now())
+			if err != nil {
+				return booted, nil // All slots currently busy; remaining jobs stay safely queued in GitHub
+			}
+			jitLabels := LabelsForRepo(repoCfg.Repo)
+			plan, err := BuildCISlotPlan(slot, job.JobID, job.RunID, repoCfg.Repo, jitLabels, p.GoldenDir, p.WorkDir, CITopology())
+			if err != nil {
+				p.Allocator.Release(job.JobID, p.Now())
+				return booted, err
+			}
+			runnerName := fmt.Sprintf("fc-graviton-s%02d-job-%d", slot, job.JobID)
+			jitToken, err := p.Minter.MintJITConfig(ctx, repoCfg.Repo, runnerName, jitLabels)
+			if err != nil {
+				p.Allocator.Release(job.JobID, p.Now())
+				return booted, err
+			}
+			payload := JITRunnerPayload{
+				Slot:             slot,
+				JobID:            job.JobID,
+				Repo:             repoCfg.Repo,
+				RunnerName:       runnerName,
+				Labels:           jitLabels,
+				EncodedJITConfig: jitToken,
+				Ephemeral:        true,
+			}
+			if p.Backend != nil {
+				if err := p.Backend.BootSlot(ctx, plan, payload); err != nil {
+					p.Allocator.Release(job.JobID, p.Now())
+					return booted, err
+				}
+			}
+			_ = p.Allocator.MarkRunning(slot)
+			p.mu.Lock()
+			p.dispatched[job.JobID] = plan
+			p.mu.Unlock()
+			booted = append(booted, plan)
+		}
+	}
+	return booted, nil
+}
+
+func jobMatchesRepoLabels(jobLabels, required []string) bool {
+	if len(jobLabels) == 0 || len(required) == 0 {
+		return false
+	}
+	have := make(map[string]bool, len(jobLabels))
+	for _, l := range jobLabels {
+		if strings.EqualFold(l, "macOS") || strings.EqualFold(l, "windows") {
+			return false
+		}
+		have[strings.ToLower(l)] = true
+	}
+	for _, req := range required {
+		if !have[strings.ToLower(req)] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *MultiRepoFleetPoller) fetchQueuedJobs(ctx context.Context, repo string) ([]QueuedWorkflowJob, error) {
+	base := strings.TrimRight(p.BaseURL, "/")
+	runsURL := fmt.Sprintf("%s/repos/%s/actions/runs?status=queued&per_page=10", base, repo)
+	rawRuns, err := p.getJSON(ctx, runsURL)
+	if err != nil {
+		return nil, err
+	}
+	var runsResp struct {
+		WorkflowRuns []struct {
+			ID int64 `json:"id"`
+		} `json:"workflow_runs"`
+	}
+	if err := json.Unmarshal(rawRuns, &runsResp); err != nil {
+		return nil, err
+	}
+	var out []QueuedWorkflowJob
+	for _, run := range runsResp.WorkflowRuns {
+		jobsURL := fmt.Sprintf("%s/repos/%s/actions/runs/%d/jobs", base, repo, run.ID)
+		rawJobs, err := p.getJSON(ctx, jobsURL)
+		if err != nil {
+			return nil, err
+		}
+		var jobsResp struct {
+			Jobs []struct {
+				ID     int64    `json:"id"`
+				Name   string   `json:"name"`
+				Status string   `json:"status"`
+				Labels []string `json:"labels"`
+			} `json:"jobs"`
+		}
+		if err := json.Unmarshal(rawJobs, &jobsResp); err != nil {
+			return nil, err
+		}
+		for _, j := range jobsResp.Jobs {
+			if j.Status == "queued" {
+				out = append(out, QueuedWorkflowJob{
+					Repo:   repo,
+					RunID:  run.ID,
+					JobID:  j.ID,
+					Name:   j.Name,
+					Labels: j.Labels,
+				})
+			}
+		}
+	}
+	return out, nil
+}
+
+func (p *MultiRepoFleetPoller) getJSON(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.Token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := p.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fccompose: GET %s HTTP %d: %s", url, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
+}

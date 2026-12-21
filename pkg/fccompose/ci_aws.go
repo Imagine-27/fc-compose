@@ -284,14 +284,19 @@ type RepoLabelMapping struct {
 	Repo              string   `json:"repo"`
 	RetiredHostRunner string   `json:"retired_host_runner"`
 	RunsOnLabels      []string `json:"runs_on_labels"`
+	JITRunnerLabels   []string `json:"jit_runner_labels"`
 	TargetPool        string   `json:"target_pool"`
+	RequiresMacOSHost bool     `json:"requires_macos_host,omitempty"`
 }
 
 // DefaultRunnerCutoverLabels returns the complete multi-repo CI label set migrated off lucifer (#6).
 func DefaultRunnerCutoverLabels() []string {
 	return []string{
 		"self-hosted",
+		"linux",
+		"arm64",
 		"fc-graviton",
+		"fc-compose-ci",
 		"legend-ci",
 		"goast-ci",
 		"fst-ci",
@@ -301,23 +306,103 @@ func DefaultRunnerCutoverLabels() []string {
 		"tekel-ci",
 		"chi-reclaim-ci",
 		"gitproof-ci",
-		"legal-ci",
 	}
 }
 
-// DefaultRepoLabelCutover enumerates all 11 repositories migrated off lucifer laptop runners (#6).
+// DefaultRepoLabelCutover enumerates all active code repositories migrated off lucifer laptop runners (#6).
 func DefaultRepoLabelCutover() []RepoLabelMapping {
 	return []RepoLabelMapping{
-		{Repo: "LEGEND-Rail/legend", RetiredHostRunner: "lucifer-legend,lucifer-legend-2", RunsOnLabels: []string{"self-hosted", "legend-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "jgrant27/goast", RetiredHostRunner: "lucifer-goast,lucifer-goast-2", RunsOnLabels: []string{"self-hosted", "goast-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "jgrant27/fst", RetiredHostRunner: "lucifer-fst", RunsOnLabels: []string{"self-hosted", "fst-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/enigma", RetiredHostRunner: "lucifer-enigma", RunsOnLabels: []string{"self-hosted", "enigma-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "jgrant27/sgyal", RetiredHostRunner: "lucifer-sgyal", RunsOnLabels: []string{"self-hosted", "sgyal-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/wayside", RetiredHostRunner: "lucifer-wayside", RunsOnLabels: []string{"self-hosted", "wayside-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/tekel", RetiredHostRunner: "lucifer-tekel", RunsOnLabels: []string{"self-hosted", "tekel-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "jgrant27/chi-reclaim", RetiredHostRunner: "lucifer-chi-reclaim", RunsOnLabels: []string{"self-hosted", "chi-reclaim-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/gitproof", RetiredHostRunner: "lucifer-gitproof", RunsOnLabels: []string{"self-hosted", "gitproof-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/gitproof-verify", RetiredHostRunner: "lucifer-gitproof-verify", RunsOnLabels: []string{"self-hosted", "gitproof-ci"}, TargetPool: "fc-compose-graviton-spot"},
-		{Repo: "LEGEND-Rail/legal", RetiredHostRunner: "lucifer-legal", RunsOnLabels: []string{"self-hosted", "legal-ci"}, TargetPool: "fc-compose-graviton-spot"},
+		{
+			Repo:              "jgrant27/fc-compose",
+			RetiredHostRunner: "lucifer-fc-compose",
+			RunsOnLabels:      []string{"self-hosted", "fc-compose-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "fc-compose-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/legend",
+			RetiredHostRunner: "lucifer-legend,lucifer-legend-2",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/legend27",
+			RetiredHostRunner: "lucifer-legend,lucifer-legend-2",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/goast",
+			RetiredHostRunner: "lucifer-goast,lucifer-goast-2",
+			RunsOnLabels:      []string{"self-hosted", "goast-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "goast-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/fst",
+			RetiredHostRunner: "lucifer-fst",
+			RunsOnLabels:      []string{"self-hosted", "fst-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "fst-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/enigma",
+			RetiredHostRunner: "lucifer-enigma",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "enigma-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/sgyal",
+			RetiredHostRunner: "lucifer-sgyal",
+			RunsOnLabels:      []string{"self-hosted", "sgyal-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "sgyal-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/sgyal-os",
+			RetiredHostRunner: "lucifer-sgyal",
+			RunsOnLabels:      []string{"self-hosted", "sgyal-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "sgyal-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/tekel",
+			RetiredHostRunner: "lucifer-tekel",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "tekel-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "jgrant27/chi-reclaim",
+			RetiredHostRunner: "lucifer-chi-reclaim",
+			RunsOnLabels:      []string{"self-hosted", "chi-reclaim-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "chi-reclaim-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/gitproof",
+			RetiredHostRunner: "lucifer-gitproof",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "gitproof-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/gitproof-verify",
+			RetiredHostRunner: "lucifer-gitproof-verify",
+			RunsOnLabels:      []string{"self-hosted", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "gitproof-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+		},
+		{
+			Repo:              "LEGEND-Rail/wayside",
+			RetiredHostRunner: "lucifer-wayside",
+			RunsOnLabels:      []string{"self-hosted", "macOS", "ARM64", "legend-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "legend-ci", "wayside-ci"},
+			TargetPool:        "fc-compose-graviton-spot",
+			RequiresMacOSHost: true,
+		},
 	}
 }
