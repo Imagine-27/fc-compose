@@ -346,7 +346,7 @@ func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload
 		shellBin = "/bin/sh"
 	}
 	fmt.Printf("\nFC_EXEC_BEGIN slot=%d job=%d\n", cfg.Slot, payload.JobID)
-	cmd := exec.Command(shellBin, "-lc", payload.ExecCommand)
+	cmd := exec.Command(shellBin, "-c", payload.ExecCommand)
 	cmd.Dir = workDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
