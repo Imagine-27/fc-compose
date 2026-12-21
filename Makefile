@@ -1,7 +1,7 @@
 ARCH ?= arm64
 KERNEL_DIR ?= $(HOME)/sgyal-os/build/firecracker
 
-.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover kani
+.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover ci-fleet ci-smoke kani
 
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
@@ -25,6 +25,9 @@ ci-cfn: ## Emit deterministic zero-YAML AWS Graviton Bare-Metal Spot CloudFormat
 
 ci-cutover: ## Print multi-repo self-hosted runner label cutover matrix
 	@go run ./cmd/fc-compose ci-cutover
+
+ci-fleet: ## Show zero-inbound 12-repo Firecracker CI fleet configuration
+	@go run ./cmd/fc-compose ci-fleet
 
 init: ## Initialize a local zero-YAML fc-compose workspace
 	@go run ./cmd/fc-compose init

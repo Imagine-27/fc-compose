@@ -26,10 +26,14 @@ cargo run --manifest-path rust/Cargo.toml -- ci-plan --slot 3 --job 42001 --repo
 # 3. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle cost)
 make ci-cfn
 
-# 4. Inspect multi-repo self-hosted runner label cutover matrix
+# 4. Inspect multi-repo self-hosted runner label cutover & 12-repo zero-inbound fleet poller
 make ci-cutover
+make ci-fleet
 
-# 5. Run Go + Rust tests and all 24 AWS Kani CBMC formal proofs
+# 5. Run live 6-microVM /dev/kvm Firecracker v1.19.0 + virtio-vsock 10443 E2E smoke test (Linux KVM root)
+sudo ./fc-compose ci-smoke -slot 1 -job-id 42001 -repo jgrant27/fc-compose
+
+# 6. Run Go + Rust tests and all 24 AWS Kani CBMC formal proofs
 make test
 make kani
 ```
