@@ -136,6 +136,12 @@ func findPostgresBinDir() string {
 	return ""
 }
 
+func parkGuestPID1() {
+	for {
+		time.Sleep(24 * time.Hour)
+	}
+}
+
 func startRealOrStubPostgres(cfg guestConfig) {
 	pgBin := findPostgresBinDir()
 	if pgBin != "" {
@@ -156,19 +162,23 @@ func startRealOrStubPostgres(cfg guestConfig) {
 			_ = os.WriteFile(hbaPath, []byte("local all all trust\nhost all all 0.0.0.0/0 trust\nhost all all ::/0 trust\n"), 0o600)
 			startCmd := fmt.Sprintf("%s/pg_ctl -D %s -l /scratch/postgres.log -w start", pgBin, pgData)
 			if err := exec.Command("su", "-s", "/bin/sh", "postgres", "-c", startCmd).Run(); err == nil {
-				setupSQL := fmt.Sprintf("%s/psql -p %d -U postgres -c \"CREATE ROLE enigma WITH SUPERUSER LOGIN PASSWORD 'enigma';\" && %s/createdb -p %d -U postgres -O enigma enigma && %s/createdb -p %d -U postgres -O enigma enigma_test && %s/createdb -p %d -U postgres app",
+				setupSQL := fmt.Sprintf("%s/psql -h 127.0.0.1 -p %d -U postgres -c \"CREATE ROLE enigma WITH SUPERUSER LOGIN PASSWORD 'enigma';\" && %s/createdb -h 127.0.0.1 -p %d -U postgres -O enigma enigma && %s/createdb -h 127.0.0.1 -p %d -U postgres -O enigma enigma_test && %s/createdb -h 127.0.0.1 -p %d -U postgres app",
 					pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port)
 				_ = exec.Command("su", "-s", "/bin/sh", "postgres", "-c", setupSQL).Run()
 				fmt.Printf("FC_SERVICE_READY service=postgres engine=postgresql addr=0.0.0.0:%d\n", cfg.Port)
-				select {}
+				parkGuestPID1()
+			} else if logBytes, lerr := os.ReadFile("/scratch/postgres.log"); lerr == nil {
+				fmt.Fprintf(os.Stderr, "pg_ctl start failed: %v\n%s\n", err, string(logBytes))
 			}
+		} else {
+			fmt.Fprintf(os.Stderr, "initdb failed: %v\n", err)
 		}
 	}
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "postgres listen failed: %v\n", err)
-		select {}
+		parkGuestPID1()
 	}
 	fmt.Printf("FC_SERVICE_READY service=postgres engine=stub addr=0.0.0.0:%d\n", cfg.Port)
 	for {
@@ -201,7 +211,7 @@ func main() {
 
 	case "migrate":
 		pgAddr := fmt.Sprintf("172.16.%d.11:55432", cfg.Slot)
-		for attempt := 0; attempt < 60; attempt++ {
+		for attempt := 0; attempt < 150; attempt++ {
 			c, err := net.DialTimeout("tcp", pgAddr, 500*time.Millisecond)
 			if err == nil {
 				_ = c.Close()
@@ -210,7 +220,7 @@ func main() {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		select {}
+		parkGuestPID1()
 
 	case "gh-runner":
 		serveVsockJITRunner(cfg)
@@ -232,7 +242,7 @@ func main() {
 		addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 		fmt.Printf("FC_SERVICE_READY service=%s addr=%s\n", cfg.Service, addr)
 		_ = http.ListenAndServe(addr, mux)
-		select {}
+		parkGuestPID1()
 	}
 }
 
@@ -240,7 +250,7 @@ func serveVsockJITRunner(cfg guestConfig) {
 	acceptFn, err := listenVsock(10443)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FC_VSOCK_ERROR: %v\n", err)
-		select {}
+		parkGuestPID1()
 	}
 	fmt.Printf("FC_RUNNER_VSOCK_LISTENING cid=%d port=10443 ip=%s\n", cfg.CID, cfg.IP)
 	for {

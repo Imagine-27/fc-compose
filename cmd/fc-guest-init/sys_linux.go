@@ -22,6 +22,16 @@ func setupGuestOS() error {
 	_ = syscall.Mount("proc", "/proc", "proc", 0, "")
 	_ = syscall.Mount("sysfs", "/sys", "sysfs", 0, "")
 	_ = syscall.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
+	for _, link := range []struct{ target, path string }{
+		{"/proc/self/fd", "/dev/fd"},
+		{"/proc/self/fd/0", "/dev/stdin"},
+		{"/proc/self/fd/1", "/dev/stdout"},
+		{"/proc/self/fd/2", "/dev/stderr"},
+	} {
+		if _, err := os.Lstat(link.path); err != nil {
+			_ = os.Symlink(link.target, link.path)
+		}
+	}
 	_ = os.MkdirAll("/dev/pts", 0o755)
 	_ = syscall.Mount("devpts", "/dev/pts", "devpts", 0, "")
 	_ = os.MkdirAll("/dev/shm", 0o1777)
