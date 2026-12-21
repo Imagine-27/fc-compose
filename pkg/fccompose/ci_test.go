@@ -684,6 +684,13 @@ func (f *fakeHostCmdRunner) StartDaemon(_ context.Context, logPath string, name 
 					}
 					raw, _ := json.Marshal(proof)
 					_, _ = conn.Write(append(raw, '\n'))
+					if p.ExecCommand != "" {
+						lf, ferr := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+						if ferr == nil {
+							_, _ = lf.WriteString("\nFC_EXEC_BEGIN\nEXEC_OK:" + p.ExecCommand + "\nFC_EXEC_EXIT code=0\n")
+							_ = lf.Close()
+						}
+					}
 				}
 			}()
 		}
@@ -918,5 +925,57 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	defer func() { _ = tcpLn.Close() }()
 	if perr := (NetHealthProber{}).Probe(context.Background(), ServiceSpec{ID: 1, Name: "postgres", Port: 55432, HealthURL: "tcp://" + tcpLn.Addr().String()}); perr != nil {
 		t.Fatalf("expected tcp:// HealthURL probe to succeed: %v", perr)
+	}
+
+	// Verify SetMinSlot expands maxSlots when minSlot > maxSlots (-min-slot 4 -max-slots 1)
+	shardedAlloc, serr := NewSlotAllocator(1)
+	if serr != nil {
+		t.Fatalf("NewSlotAllocator(1): %v", serr)
+	}
+	shardedAlloc.SetMinSlot(4)
+	gotSlot, aerr := shardedAlloc.Acquire(9401, "LEGEND-Rail/gitproof-action", time.Now())
+	if aerr != nil || gotSlot != 4 {
+		t.Fatalf("expected SetMinSlot(4) on maxSlots=1 to allocate slot 4 (never clobbering slot 1), got slot=%d err=%v", gotSlot, aerr)
+	}
+	if _, busyErr := shardedAlloc.Acquire(9402, "LEGEND-Rail/tekel", time.Now()); busyErr == nil {
+		t.Fatal("expected single-slot shard [4..4] to reject second concurrent lease")
+	}
+
+	// Verify SingleVMRunnerTopology & TopologyForRepo routing
+	singleSpecs := SingleVMRunnerTopology()
+	if len(singleSpecs) != 1 || singleSpecs[0].ID != ServiceIDGHRunner {
+		t.Fatalf("expected 1-node gh-runner topology, got %+v", singleSpecs)
+	}
+	if len(TopologyForRepo("LEGEND-Rail/gitproof")) != 1 || len(TopologyForRepo("LEGEND-Rail/enigma")) != 6 {
+		t.Fatalf("unexpected TopologyForRepo sizes: gitproof=%d enigma=%d", len(TopologyForRepo("LEGEND-Rail/gitproof")), len(TopologyForRepo("LEGEND-Rail/enigma")))
+	}
+
+	// Verify RunCIExec (in-cloud /dev/kvm Firecracker microVM command streaming over virtio-vsock 10443)
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56001, "LEGEND-Rail/gitproof-verify", golden, work, "", "   ", nil); err == nil || code != 2 {
+		t.Fatalf("expected empty execCmd to return code=2 error, got code=%d err=%v", code, err)
+	}
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example\n"), 0o644)
+	var execOut bytes.Buffer
+	kvm.ScratchSizeMiB = 1
+	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "LEGEND-Rail/gitproof-verify", golden, work, wsDir, "go test ./...", &execOut)
+	if execErr != nil || execCode != 0 || !execRep.TornDown || execRep.MicroVMCount != 1 {
+		t.Fatalf("RunCIExec failed: code=%d err=%v rep=%+v", execCode, execErr, execRep)
+	}
+	if !strings.Contains(execOut.String(), "EXEC_OK:go test ./...") {
+		t.Fatalf("expected live guest console output in execOut, got: %s", execOut.String())
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if _, code, err := RunCIExec(cctx, kvm, 99, 56003, "LEGEND-Rail/gitproof-verify", golden, work, "", "echo hi", nil); err == nil || code == 0 {
+		t.Fatal("expected invalid slot 99 in RunCIExec to fail")
+	}
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56004, "LEGEND-Rail/gitproof-verify", filepath.Join(tmp, "missing-golden"), work, "", "echo hi", nil); err == nil || code == 0 {
+		t.Fatal("expected missing golden dir in RunCIExec to fail")
+	}
+	kvm.ScratchSizeMiB = 0
+	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "LEGEND-Rail/gitproof-verify", golden, work, "", "echo never", nil); err == nil || code == 0 {
+		t.Fatal("expected cancelled context in RunCIExec to fail")
 	}
 }

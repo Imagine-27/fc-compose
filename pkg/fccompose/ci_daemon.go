@@ -57,6 +57,7 @@ type JITRunnerPayload struct {
 	RunnerName       string   `json:"runner_name"`
 	Labels           []string `json:"labels"`
 	EncodedJITConfig string   `json:"encoded_jit_config"`
+	ExecCommand      string   `json:"exec_command,omitempty"`
 	Ephemeral        bool     `json:"ephemeral"`
 }
 

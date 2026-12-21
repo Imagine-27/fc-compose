@@ -198,6 +198,9 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 			return fmt.Errorf("fccompose: missing golden rootfs %s: %w", n.GoldenRootfsPath, err)
 		}
 		_ = os.Remove(n.VsockPath)
+		if info, statErr := os.Stat(n.ScratchDrivePath); statErr == nil && info.Size() > 0 {
+			continue
+		}
 		f, err := os.OpenFile(n.ScratchDrivePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
@@ -260,7 +263,7 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 			}
 		}
 		for _, n := range layerNodes {
-			if !CanBootInLayer(n.ServiceID, healthyLayer) {
+			if len(plan.Nodes) > 1 && !CanBootInLayer(n.ServiceID, healthyLayer) {
 				_ = b.TeardownSlot(context.Background(), plan)
 				return fmt.Errorf("fccompose: CanBootInLayer refused %s (layer=%d healthy=%d)", n.Name, n.Layer, healthyLayer)
 			}
@@ -324,6 +327,7 @@ func (b *KVMFirecrackerSlotBackend) watchEphemeralRunnerExit(plan CISlotPlan, ru
 		}
 		raw, err := os.ReadFile(runnerLog)
 		if err == nil && strings.Contains(string(raw), "FC_RUNNER_EXEC_DONE") {
+			_ = os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(runnerLog)), fmt.Sprintf("last-slot-%02d-runner.log", plan.Slot)), raw, 0o644)
 			time.Sleep(300 * time.Millisecond)
 			_ = b.TeardownSlot(context.Background(), plan)
 			if b.OnSlotExited != nil {
@@ -456,6 +460,116 @@ func RunCISmokeE2E(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot
 	}, nil
 }
 
+// RunCIExec boots a repo's Alpine 3.21 Firecracker microVM topology on /dev/kvm (e.g. inside GitHub's ubuntu-24.04 cloud runner),
+// streams execCmd over virtio-vsock port 10443, tails live guest console output, tears down in reverse-DAG order, and returns the guest exit code.
+func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, workspaceDir, execCmd string, out io.Writer) (CISmokeReport, int, error) {
+	if strings.TrimSpace(execCmd) == "" {
+		return CISmokeReport{}, 2, errors.New("fccompose: execCmd is required for RunCIExec")
+	}
+	labels := LabelsForRepo(repo)
+	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, TopologyForRepo(repo))
+	if err != nil {
+		return CISmokeReport{}, 1, err
+	}
+	var runnerNode CISlotNode
+	for _, n := range plan.Nodes {
+		if n.IsRunner {
+			runnerNode = n
+			break
+		}
+	}
+	if strings.TrimSpace(workspaceDir) != "" {
+		scratchRoot := filepath.Join(filepath.Dir(runnerNode.ScratchDrivePath), "stage-scratch")
+		stageWS := filepath.Join(scratchRoot, "workspace")
+		if err := os.MkdirAll(stageWS, 0o755); err != nil {
+			return CISmokeReport{}, 1, err
+		}
+		if err := backend.Runner.Run(ctx, "cp", "-a", filepath.Clean(workspaceDir)+"/.", stageWS+"/"); err != nil {
+			_ = os.RemoveAll(scratchRoot)
+			return CISmokeReport{}, 1, err
+		}
+		scratchMiB := backend.ScratchSizeMiB
+		if scratchMiB <= 0 {
+			scratchMiB = 2048
+		}
+		f, err := os.OpenFile(runnerNode.ScratchDrivePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = os.RemoveAll(scratchRoot)
+			return CISmokeReport{}, 1, err
+		}
+		_ = f.Truncate(scratchMiB << 20)
+		_ = f.Close()
+		mkErr := backend.Runner.Run(ctx, "mkfs.ext4", "-F", "-q", "-d", scratchRoot, runnerNode.ScratchDrivePath)
+		_ = os.RemoveAll(scratchRoot)
+		if mkErr != nil {
+			return CISmokeReport{}, 1, mkErr
+		}
+	}
+
+	t0 := time.Now()
+	payload := JITRunnerPayload{
+		Slot:             slot,
+		JobID:            jobID,
+		Repo:             repo,
+		RunnerName:       fmt.Sprintf("fc-cloud-s%02d-job-%d", slot, jobID),
+		Labels:           labels,
+		EncodedJITConfig: "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN",
+		ExecCommand:      execCmd,
+		Ephemeral:        true,
+	}
+	if err := backend.BootSlot(ctx, plan, payload); err != nil {
+		return CISmokeReport{}, 1, err
+	}
+	bootDur := time.Since(t0).Round(time.Millisecond)
+	proof, _ := backend.LastProof(slot)
+
+	runnerLog := filepath.Join(filepath.Dir(runnerNode.VMConfigPath), fmt.Sprintf("%s.log", runnerNode.Name))
+	var offset int
+	exitCode := -1
+	poll := backend.PollInterval
+	if poll <= 0 {
+		poll = 100 * time.Millisecond
+	}
+	for exitCode < 0 {
+		select {
+		case <-ctx.Done():
+			_ = backend.TeardownSlot(context.Background(), plan)
+			return CISmokeReport{}, 124, ctx.Err()
+		default:
+		}
+		raw, _ := os.ReadFile(runnerLog)
+		if len(raw) > offset {
+			chunk := raw[offset:]
+			offset = len(raw)
+			if out != nil {
+				_, _ = out.Write(chunk)
+			}
+		}
+		if idx := strings.Index(string(raw), "FC_EXEC_EXIT code="); idx >= 0 {
+			tail := string(raw)[idx+len("FC_EXEC_EXIT code="):]
+			if nl := strings.IndexAny(tail, "\r\n"); nl >= 0 {
+				var parsed int
+				if _, serr := fmt.Sscanf(strings.TrimSpace(tail[:nl]), "%d", &parsed); serr == nil {
+					exitCode = parsed
+					break
+				}
+			}
+		}
+		time.Sleep(poll)
+	}
+	_ = backend.TeardownSlot(context.Background(), plan)
+	return CISmokeReport{
+		Slot:         slot,
+		Bridge:       plan.BridgeName,
+		Subnet:       plan.SubnetCIDR,
+		MicroVMCount: len(plan.Nodes),
+		BootDuration: bootDur.String(),
+		Proof:        proof,
+		FleetRepos:   len(DefaultCodeRepoFleet()),
+		TornDown:     true,
+	}, exitCode, nil
+}
+
 // DefaultCodeRepoFleet returns all Linux/Firecracker-compatible code repositories from DefaultRepoLabelCutover (#6).
 func DefaultCodeRepoFleet() []RepoLabelMapping {
 	var out []RepoLabelMapping
@@ -465,6 +579,16 @@ func DefaultCodeRepoFleet() []RepoLabelMapping {
 		}
 	}
 	return out
+}
+
+// TopologyForRepo selects SingleVMRunnerTopology for pure unit/compiler repos and full CITopology for multi-service DB/chain repos.
+func TopologyForRepo(repo string) []ServiceSpec {
+	switch strings.ToLower(strings.TrimSpace(repo)) {
+	case "legend-rail/legend", "jgrant27/legend27", "legend-rail/enigma", "legend-rail/legend-id-sidecar", "jgrant27/chi-reclaim", "jgrant27/fc-compose":
+		return CITopology()
+	default:
+		return SingleVMRunnerTopology()
+	}
 }
 
 // LabelsForRepo returns the exact JIT runner label set for any configured code repo (or defaults if unlisted).
@@ -577,12 +701,12 @@ func (p *MultiRepoFleetPoller) PollOnce(ctx context.Context) ([]CISlotPlan, erro
 				return booted, nil // All slots currently busy; remaining jobs stay safely queued in GitHub
 			}
 			jitLabels := LabelsForRepo(repoCfg.Repo)
-			plan, err := BuildCISlotPlan(slot, job.JobID, job.RunID, repoCfg.Repo, jitLabels, p.GoldenDir, p.WorkDir, CITopology())
+			plan, err := BuildCISlotPlan(slot, job.JobID, job.RunID, repoCfg.Repo, jitLabels, p.GoldenDir, p.WorkDir, TopologyForRepo(repoCfg.Repo))
 			if err != nil {
 				p.Allocator.Release(job.JobID, p.Now())
 				return booted, err
 			}
-			runnerName := fmt.Sprintf("fc-graviton-s%02d-job-%d", slot, job.JobID)
+			runnerName := fmt.Sprintf("fc-graviton-s%02d-job-%d-%d", slot, job.JobID, p.Now().Unix()%10000)
 			jitToken, err := p.Minter.MintJITConfig(ctx, repoCfg.Repo, runnerName, jitLabels)
 			if err != nil {
 				p.Allocator.Release(job.JobID, p.Now())

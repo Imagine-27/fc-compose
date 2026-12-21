@@ -20,22 +20,24 @@ import (
 var siblingProbeTimeout = 2 * time.Second
 
 type guestConfig struct {
-	Slot    int64
-	Service string
-	IP      string
-	Gateway string
-	Port    int
-	CID     int64
+	Slot     int64
+	Service  string
+	IP       string
+	Gateway  string
+	Port     int
+	CID      int64
+	Siblings int
 }
 
 func parseKernelCmdline(cmdline string) guestConfig {
 	cfg := guestConfig{
-		Slot:    1,
-		Service: "microvm-kernel",
-		IP:      "172.16.1.10",
-		Gateway: "172.16.1.1",
-		Port:    8443,
-		CID:     116,
+		Slot:     1,
+		Service:  "microvm-kernel",
+		IP:       "172.16.1.10",
+		Gateway:  "172.16.1.1",
+		Port:     8443,
+		CID:      116,
+		Siblings: -1,
 	}
 	for _, tok := range strings.Fields(cmdline) {
 		k, v, ok := strings.Cut(tok, "=")
@@ -60,6 +62,10 @@ func parseKernelCmdline(cmdline string) guestConfig {
 		case "fc.cid":
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				cfg.CID = n
+			}
+		case "fc.siblings":
+			if n, err := strconv.Atoi(v); err == nil {
+				cfg.Siblings = n
 			}
 		}
 	}
@@ -252,7 +258,13 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 		return
 	}
 	onDisk := tokenExistsOnDisk()
-	siblings, allOK := probeSiblings(cfg.Slot)
+	var siblings []string
+	allOK := true
+	if cfg.Siblings == 0 {
+		siblings = []string{"single-vm-runner"}
+	} else {
+		siblings, allOK = probeSiblings(cfg.Slot)
+	}
 	proof := fccompose.GuestJITExecutionProof{
 		Slot:               cfg.Slot,
 		JobID:              payload.JobID,
@@ -273,6 +285,10 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	fmt.Printf("FC_RUNNER_JIT_PROVED repo=%s runner=%s siblings=%d all_ok=%v token_on_disk=%v\n",
 		payload.Repo, payload.RunnerName, len(siblings), allOK, onDisk)
 
+	if payload.ExecCommand != "" {
+		go executeEphemeralCommand(cfg, payload)
+		return
+	}
 	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
 		if _, err := os.Stat("/opt/actions-runner/bin/Runner.Listener"); err == nil {
 			go executeEphemeralActionsRunner(cfg, payload)
@@ -280,27 +296,112 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	}
 }
 
-func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerPayload) {
-	jitDir := "/run/jit-runner"
-	_ = mountTmpfs(jitDir, "256m")
-	_ = os.Symlink("/opt/actions-runner/bin", filepath.Join(jitDir, "bin"))
-	_ = os.Symlink("/opt/actions-runner/externals", filepath.Join(jitDir, "externals"))
+func guestIsolatedEnv(slot int64) []string {
+	return []string{
+		"RUNNER_ALLOW_RUNASROOT=1",
+		"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
+		"HOME=/scratch/home",
+		"USER=root",
+		"TMPDIR=/scratch/tmp",
+		"GOCACHE=/scratch/gocache",
+		"GOPATH=/scratch/go",
+		"GOMODCACHE=/scratch/go/pkg/mod",
+		"GOTOOLCHAIN=auto",
+		"DEBIAN_FRONTEND=noninteractive",
+		"AWS_EC2_METADATA_DISABLED=true",
+		fmt.Sprintf("FC_SLOT=%d", slot),
+		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", slot),
+		"FC_POSTGRES_PORT=55432",
+		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/enigma_test?sslmode=disable", slot),
+		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+}
+
+func prepareScratchCaches() {
 	_ = os.MkdirAll("/scratch/work", 0o755)
 	_ = os.MkdirAll("/scratch/tmp", 0o1777)
 	_ = os.MkdirAll("/scratch/gocache", 0o755)
+	if _, err := os.Stat("/opt/fc-toolchain/gocache"); err == nil {
+		_ = mountOverlay("/opt/fc-toolchain/gocache", "/scratch/gocache-upper", "/scratch/gocache-work", "/scratch/gocache")
+	}
+	_ = os.MkdirAll("/scratch/go/pkg/mod", 0o755)
+	if _, err := os.Stat("/opt/fc-toolchain/gomodcache"); err == nil {
+		_ = mountOverlay("/opt/fc-toolchain/gomodcache", "/scratch/gomod-upper", "/scratch/gomod-work", "/scratch/go/pkg/mod")
+	}
 	_ = os.MkdirAll("/scratch/go/bin", 0o755)
 	_ = os.MkdirAll("/scratch/home/.claude/tools", 0o755)
-	_ = os.Symlink("/scratch/work", filepath.Join(jitDir, "_work"))
+	if _, err := os.Stat("/opt/fc-toolchain/bin/fst-index"); err == nil {
+		_ = os.Symlink("/opt/fc-toolchain/bin/fst-index", "/scratch/home/.claude/tools/fst-index")
+	}
+}
+
+func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload) {
+	prepareScratchCaches()
+	workDir := "/scratch/workspace"
+	if _, err := os.Stat(workDir); err != nil {
+		_ = os.MkdirAll(workDir, 0o755)
+	}
+	shellBin := "/bin/bash"
+	if _, err := os.Stat(shellBin); err != nil {
+		shellBin = "/bin/sh"
+	}
+	fmt.Printf("\nFC_EXEC_BEGIN slot=%d job=%d\n", cfg.Slot, payload.JobID)
+	cmd := exec.Command(shellBin, "-lc", payload.ExecCommand)
+	cmd.Dir = workDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(guestIsolatedEnv(cfg.Slot),
+		"GITHUB_ACTIONS=true",
+		"CI=true",
+		"GITHUB_REPOSITORY="+payload.Repo,
+		"GITHUB_WORKSPACE="+workDir,
+		"RUNNER_TEMP=/scratch/tmp",
+	)
+	exitCode := 0
+	if err := cmd.Run(); err != nil {
+		exitCode = 1
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		}
+	}
+	fmt.Printf("\nFC_EXEC_EXIT code=%d\n", exitCode)
+	poweroffGuest()
+}
+
+func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerPayload) {
+	jitRoot := "/run/jit-runner"
+	_ = mountTmpfs(jitRoot, "512m")
+	mergedDir := filepath.Join(jitRoot, "runner")
+	if err := mountOverlay("/opt/actions-runner", filepath.Join(jitRoot, "upper"), filepath.Join(jitRoot, "ovlwork"), mergedDir); err != nil {
+		fmt.Fprintf(os.Stderr, "overlay mount fallback to cp: %v\n", err)
+		_ = os.MkdirAll(mergedDir, 0o755)
+		_ = exec.Command("cp", "-a", "/opt/actions-runner/.", mergedDir+"/").Run()
+	}
+	_ = os.MkdirAll("/scratch/work", 0o755)
+	_ = os.MkdirAll("/scratch/tmp", 0o1777)
+	_ = os.MkdirAll("/scratch/gocache", 0o755)
+	if _, err := os.Stat("/opt/fc-toolchain/gocache"); err == nil {
+		_ = mountOverlay("/opt/fc-toolchain/gocache", "/scratch/gocache-upper", "/scratch/gocache-work", "/scratch/gocache")
+	}
+	_ = os.MkdirAll("/scratch/go/pkg/mod", 0o755)
+	if _, err := os.Stat("/opt/fc-toolchain/gomodcache"); err == nil {
+		_ = mountOverlay("/opt/fc-toolchain/gomodcache", "/scratch/gomod-upper", "/scratch/gomod-work", "/scratch/go/pkg/mod")
+	}
+	_ = os.MkdirAll("/scratch/go/bin", 0o755)
+	_ = os.MkdirAll("/scratch/home/.claude/tools", 0o755)
+	_ = os.RemoveAll(filepath.Join(mergedDir, "_work"))
+	_ = os.Symlink("/scratch/work", filepath.Join(mergedDir, "_work"))
 	if _, err := os.Stat("/opt/fc-toolchain/bin/fst-index"); err == nil {
 		_ = os.Symlink("/opt/fc-toolchain/bin/fst-index", "/scratch/home/.claude/tools/fst-index")
 	}
 
-	cmd := exec.Command(filepath.Join(jitDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
-	cmd.Dir = jitDir
+	cmd := exec.Command(filepath.Join(mergedDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
+	cmd.Dir = mergedDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = []string{
 		"RUNNER_ALLOW_RUNASROOT=1",
+		"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
 		"HOME=/scratch/home",
 		"USER=root",
 		"TMPDIR=/scratch/tmp",
@@ -313,11 +414,18 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerP
 		fmt.Sprintf("FC_SLOT=%d", cfg.Slot),
 		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", cfg.Slot),
 		"FC_POSTGRES_PORT=55432",
-		fmt.Sprintf("FC_POSTGRES_URL=postgres://enigma:enigma@172.16.%d.11:55432/enigma_test?sslmode=disable", cfg.Slot),
+		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/enigma_test?sslmode=disable", cfg.Slot),
 		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
 	err := cmd.Run()
+	if diagMatches, _ := filepath.Glob(filepath.Join(mergedDir, "_diag", "*.log")); len(diagMatches) > 0 && err != nil {
+		rawDiag, _ := os.ReadFile(diagMatches[len(diagMatches)-1])
+		if len(rawDiag) > 2000 {
+			rawDiag = rawDiag[len(rawDiag)-2000:]
+		}
+		fmt.Printf("FC_RUNNER_DIAG:\n%s\n", string(rawDiag))
+	}
 	fmt.Printf("FC_RUNNER_EXEC_DONE slot=%d job=%d err=%v\n", cfg.Slot, payload.JobID, err)
 	poweroffGuest()
 }

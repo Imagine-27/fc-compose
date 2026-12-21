@@ -41,8 +41,16 @@ func setupGuestOS() error {
 }
 
 func mountTmpfs(target, sizeOpt string) error {
-	_ = os.MkdirAll(target, 0o700)
+	_ = os.MkdirAll(target, 0o755)
 	return syscall.Mount("tmpfs", target, "tmpfs", 0, "size="+sizeOpt)
+}
+
+func mountOverlay(lowerDir, upperDir, workDir, mergedDir string) error {
+	for _, d := range []string{upperDir, workDir, mergedDir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
+	return syscall.Mount("overlay", mergedDir, "overlay", 0, opts)
 }
 
 func poweroffGuest() {

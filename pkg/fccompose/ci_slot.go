@@ -83,6 +83,13 @@ type CISlotPlan struct {
 	Nodes             []CISlotNode `json:"nodes"`
 }
 
+// SingleVMRunnerTopology returns a 1-microVM topology (ephemeral gh-runner only) for pure unit/compiler repos.
+func SingleVMRunnerTopology() []ServiceSpec {
+	return []ServiceSpec{
+		{ID: ServiceIDGHRunner, Name: "gh-runner", Layer: ServiceLayer(ServiceIDGHRunner)},
+	}
+}
+
 // CITopology returns the multi-microVM CI job service DAG: sibling test services + Layer-4 ephemeral gh-runner (#3).
 func CITopology() []ServiceSpec {
 	base := []ServiceSpec{
@@ -191,10 +198,25 @@ type slotLease struct {
 // SlotAllocator manages concurrent isolated CI job slots (1..maxSlots) on one Graviton .metal host (#1, #5).
 type SlotAllocator struct {
 	mu         sync.Mutex
+	minSlot    int64
 	maxSlots   int64
 	leases     map[int64]slotLease
 	jobToSlot  map[int64]int64
 	lastIdleAt time.Time
+}
+
+// SetMinSlot restricts Acquire to allocate slots >= minSlot (for sharded host pollers).
+// When minSlot exceeds maxSlots (e.g. -min-slot 4 -max-slots 1), maxSlots expands to minSlot
+// so a single-slot shard at slot N never silently falls back to slot 1.
+func (a *SlotAllocator) SetMinSlot(minSlot int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if SlotValid(minSlot) {
+		a.minSlot = minSlot
+		if a.maxSlots < minSlot {
+			a.maxSlots = minSlot
+		}
+	}
 }
 
 // NewSlotAllocator constructs a thread-safe CI slot allocator bounded by SlotValid (1..64).
@@ -221,7 +243,11 @@ func (a *SlotAllocator) Acquire(jobID int64, repo string, now time.Time) (int64,
 	if existing, ok := a.jobToSlot[jobID]; ok {
 		return existing, nil
 	}
-	for candidate := int64(1); candidate <= a.maxSlots; candidate++ {
+	startSlot := a.minSlot
+	if startSlot < 1 {
+		startSlot = 1
+	}
+	for candidate := startSlot; candidate <= a.maxSlots; candidate++ {
 		if _, busy := a.leases[candidate]; busy {
 			continue
 		}
@@ -302,6 +328,7 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 	if !VmConfigValid(vcpu, memMiB, 3) {
 		return fmt.Errorf("fccompose: invalid microVM sizing (vcpu=%d mem_mib=%d)", vcpu, memMiB)
 	}
+	siblingsCount := len(plan.Nodes) - 1
 	for _, n := range plan.Nodes {
 		if err := os.MkdirAll(filepath.Dir(n.VMConfigPath), 0o755); err != nil {
 			return err
@@ -310,8 +337,8 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 		var cfg FirecrackerSlotVMConfig
 		cfg.BootSource.KernelImagePath = kernelPath
 		cfg.BootSource.BootArgs = fmt.Sprintf(
-			"console=ttyS0 console=ttyAMA0 reboot=k panic=1 pci=off init=/sbin/fc-init fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1 fc.port=%d fc.cid=%d",
-			plan.Slot, n.Name, n.GuestIP, plan.Slot, n.Port, n.GuestCID,
+			"console=ttyS0 console=ttyAMA0 reboot=k panic=1 pci=off init=/sbin/fc-init fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1 fc.port=%d fc.cid=%d fc.siblings=%d",
+			plan.Slot, n.Name, n.GuestIP, plan.Slot, n.Port, n.GuestCID, siblingsCount,
 		)
 		cfg.Drives = []FirecrackerDrive{
 			{DriveID: "rootfs", PathOnHost: n.GoldenRootfsPath, IsRootDevice: true, IsReadOnly: true},

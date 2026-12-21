@@ -48,7 +48,7 @@ func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status|ci-plan|ci-cfn|ci-cutover|ci-fleet|ci-smoke|ci-daemon> [flags]")
+		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status|ci-plan|ci-cfn|ci-cutover|ci-fleet|ci-smoke|ci-exec|ci-daemon> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -86,6 +86,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciGoldenDir := fs.String("golden-dir", "", "Directory containing read-only golden .ext4 rootfs images")
 	ciPollOnce := fs.Bool("poll-once", false, "Run a single outbound multi-repo queue poll cycle in ci-fleet")
 	ciPollLoops := fs.Int("poll-loops", 0, "Run N outbound multi-repo queue poll cycles (with 3s sleep) in ci-fleet")
+	ciMinSlot := fs.Int64("min-slot", 1, "Minimum CI slot index to allocate (1..64)")
+	ciOnlyRepos := fs.String("only-repos", "", "Optional comma-separated owner/repo filter for ci-fleet")
+	ciWorkspace := fs.String("workspace", "", "Host workspace directory to stage into ephemeral scratch ext4 for ci-exec")
+	ciCmd := fs.String("cmd", "", "Shell command to execute inside ephemeral Alpine Firecracker microVM via virtio-vsock for ci-exec")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -204,7 +208,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			var kvmB *fccompose.KVMFirecrackerSlotBackend
 			kvmB, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, *ciKernelPath, *vcpu, *memMiB)
 			if err == nil {
-				kvmB.ReadyTimeout = 30 * time.Second
+				kvmB.ReadyTimeout = 180 * time.Second
 				backend = kvmB
 			}
 		}
@@ -212,6 +216,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 			var poller *fccompose.MultiRepoFleetPoller
 			poller, err = fccompose.NewMultiRepoFleetPoller(*ciToken, *ciMaxSlots, golden, filepath.Join(*buildDir, "ci-work"), nil, backend)
 			if err == nil {
+				poller.Allocator.SetMinSlot(*ciMinSlot)
+				if *ciOnlyRepos != "" {
+					allow := make(map[string]bool)
+					for _, r := range splitCSV(*ciOnlyRepos) {
+						allow[strings.ToLower(r)] = true
+					}
+					var filtered []fccompose.RepoLabelMapping
+					for _, m := range poller.Repos {
+						if allow[strings.ToLower(m.Repo)] {
+							filtered = append(filtered, m)
+						}
+					}
+					poller.Repos = filtered
+				}
 				loops := *ciPollLoops
 				if loops <= 0 {
 					loops = 1
@@ -252,6 +270,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		kvmBackend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, kpath, *vcpu, *memMiB)
 		if err == nil {
 			res, err = fccompose.RunCISmokeE2E(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir)
+		}
+	case "ci-exec":
+		golden := *ciGoldenDir
+		if golden == "" {
+			golden = filepath.Join(*buildDir, "golden")
+		}
+		kpath := *ciKernelPath
+		if kpath == "" {
+			kpath = filepath.Join(*kernelDir, "vmlinux")
+		}
+		var kvmBackend *fccompose.KVMFirecrackerSlotBackend
+		kvmBackend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, kpath, *vcpu, *memMiB)
+		if err == nil {
+			kvmBackend.ReadyTimeout = 180 * time.Second
+			var exitCode int
+			res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
+			if err == nil && !*asJSON {
+				return exitCode
+			}
+			if err == nil && exitCode != 0 {
+				err = fmt.Errorf("fccompose: guest command exited with code %d", exitCode)
+			}
 		}
 	case "ci-daemon":
 		labelMap := make(map[string]bool)
