@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           [ -c /dev/kvm ] || { echo "FATAL: /dev/kvm device not available"; exit 1; }
           sudo chmod 666 /dev/kvm
-          mkdir -p /tmp/fc-e2e/{bin,kernel,golden,work,rootfs/sbin}
+          mkdir -p /tmp/fc-e2e/{bin,kernel,golden,work,rootfs/sbin,rootfs/proc,rootfs/dev,rootfs/sys,rootfs/tmp}
 
           curl -fsSL -o /tmp/fc-e2e/fc.tgz \
             https://github.com/firecracker-microvm/firecracker/releases/download/v1.19.0/firecracker-v1.19.0-x86_64.tgz
