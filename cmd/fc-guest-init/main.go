@@ -121,6 +121,11 @@ func tokenExistsOnDisk() bool {
 }
 
 func findPostgresBinDir() string {
+	for _, explicit := range []string{"/usr/bin/initdb", "/usr/local/bin/initdb"} {
+		if _, err := os.Stat(explicit); err == nil {
+			return filepath.Dir(explicit)
+		}
+	}
 	if p, err := exec.LookPath("initdb"); err == nil && p != "" {
 		return filepath.Dir(p)
 	}
@@ -177,6 +182,7 @@ func startRealOrStubPostgres(cfg guestConfig) {
 }
 
 func main() {
+	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	if err := setupGuestOS(); err != nil {
 		fmt.Fprintf(os.Stderr, "fc-guest-init setup warning: %v\n", err)
 	}
