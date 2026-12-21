@@ -63,6 +63,10 @@ func mountOverlay(lowerDir, upperDir, workDir, mergedDir string) error {
 	return syscall.Mount("overlay", mergedDir, "overlay", 0, opts)
 }
 
+func syncGuestDisks() {
+	syscall.Sync()
+}
+
 func poweroffGuest() {
 	syscall.Sync()
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)

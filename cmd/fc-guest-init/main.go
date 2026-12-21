@@ -381,6 +381,7 @@ func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload
 			exitCode = exitErr.ExitCode()
 		}
 	}
+	syncGuestDisks()
 	fmt.Printf("\nFC_EXEC_EXIT code=%d\n", exitCode)
 	poweroffGuest()
 }

@@ -403,7 +403,7 @@ func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlo
 					mnt := filepath.Join(filepath.Dir(n.ScratchDrivePath), "export-mnt")
 					_ = os.MkdirAll(mnt, 0o755)
 					_ = os.MkdirAll(b.ExportDir, 0o755)
-					if b.Runner.Run(ctx, "mount", "-o", "loop,ro", n.ScratchDrivePath, mnt) == nil {
+					if b.Runner.Run(ctx, "mount", "-o", "loop,ro,noload", n.ScratchDrivePath, mnt) == nil {
 						src := filepath.Join(mnt, "export")
 						_ = b.Runner.Run(ctx, "sh", "-c", fmt.Sprintf("[ ! -d %q ] || cp -a %q/. %q/", src, src, b.ExportDir))
 						_ = b.Runner.Run(ctx, "umount", mnt)
