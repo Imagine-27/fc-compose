@@ -5,11 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use fc_lifecycle::{
-    can_start_services, kernel_header_valid, transition_allowed, vm_config_valid, zero_cloud_safe,
+    can_start_services, graviton_metal_valid, idle_drain_safe, jit_delivery_safe,
+    kernel_header_valid, spend_within_cap, transition_allowed, vm_config_valid, zero_cloud_safe,
 };
 pub use fc_topology::{
     can_boot_in_layer, dep_required, edge_strictly_acyclic, port_valid, service_layer,
-    teardown_precedes,
+    slot_guest_cid, slot_subnet_disjoint, slot_subnet_octet, slot_valid, teardown_precedes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +218,100 @@ pub fn prepare_workspace(kernel_dir: &Path, build_dir: &Path, arch: Arch, vcpu: 
     Ok(out_path)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiSlotNode {
+    pub service_id: i64,
+    pub name: &'static str,
+    pub layer: i64,
+    pub is_runner: bool,
+    pub guest_ip: String,
+    pub tap_device: String,
+    pub guest_cid: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiSlotPlan {
+    pub slot: i64,
+    pub job_id: i64,
+    pub repo: String,
+    pub bridge_name: String,
+    pub subnet_cidr: String,
+    pub nodes: Vec<CiSlotNode>,
+}
+
+pub fn ci_topology() -> Vec<ServiceSpec> {
+    let raw: [(i64, &'static str, i64, &'static str); 6] = [
+        (0, "microvm-kernel", 8443, "http://127.0.0.1:8443/"),
+        (1, "postgres", 55432, "postgres://postgres@127.0.0.1:55432/app?sslmode=disable"),
+        (2, "chain-node", 8545, "http://127.0.0.1:8545/"),
+        (3, "migrate", 0, "(one-shot SQL migrations)"),
+        (4, "api", 3937, "http://127.0.0.1:3937/"),
+        (11, "gh-runner", 0, "(ephemeral --jitconfig GitHub Actions runner)"),
+    ];
+    raw.iter()
+        .map(|(id, name, port, url)| {
+            let deps = raw
+                .iter()
+                .filter(|(dep_id, _, _, _)| dep_required(*id, *dep_id))
+                .map(|(_, dep_name, _, _)| *dep_name)
+                .collect();
+            ServiceSpec {
+                id: *id,
+                name,
+                layer: service_layer(*id),
+                port: *port,
+                url: (*url).into(),
+                depends_on: deps,
+            }
+        })
+        .collect()
+}
+
+pub fn build_ci_slot_plan(slot: i64, job_id: i64, repo: &str) -> Result<CiSlotPlan, String> {
+    if !slot_valid(slot) {
+        return Err(format!("invalid CI slot {slot} (expected 1..64)"));
+    }
+    let specs = ci_topology();
+    validate_topology(&specs)?;
+    let oct = slot_subnet_octet(slot);
+    let nodes = boot_order(&specs)
+        .into_iter()
+        .map(|s| CiSlotNode {
+            service_id: s.id,
+            name: s.name,
+            layer: s.layer,
+            is_runner: s.id == 11,
+            guest_ip: format!("172.16.{oct}.{}", 10 + s.id),
+            tap_device: format!("tap-s{slot}v{}", s.id),
+            guest_cid: slot_guest_cid(slot, s.id),
+        })
+        .collect();
+    Ok(CiSlotPlan {
+        slot,
+        job_id,
+        repo: repo.into(),
+        bridge_name: format!("fcbr{slot}"),
+        subnet_cidr: format!("172.16.{oct}.0/24"),
+        nodes,
+    })
+}
+
+pub fn format_ci_slot_plan(plan: &CiSlotPlan) -> String {
+    let mut out = format!(
+        "\n=== fc-compose v0.4 (Rust) Ephemeral CI Job Slot #{} ({} · job={}) ===\nBridge & Subnet : {} ({})\n",
+        plan.slot, plan.repo, plan.job_id, plan.bridge_name, plan.subnet_cidr
+    );
+    for n in &plan.nodes {
+        let role = if n.is_runner { "jit-runner" } else { "service" };
+        out.push_str(&format!(
+            "  [L{}] {:<15} {:<10} ip={:<14} tap={:<10} cid={}\n",
+            n.layer, n.name, role, n.guest_ip, n.tap_device, n.guest_cid
+        ));
+    }
+    out.push('\n');
+    out
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -225,7 +320,7 @@ mod kani_proofs {
     fn prove_all_dag_edges_strictly_acyclic() {
         let a: i64 = kani::any();
         let b: i64 = kani::any();
-        kani::assume((0..=10).contains(&a) && (0..=10).contains(&b));
+        kani::assume((0..=11).contains(&a) && (0..=11).contains(&b));
         assert!(edge_strictly_acyclic(a, b));
     }
 
@@ -233,11 +328,44 @@ mod kani_proofs {
     fn prove_teardown_irreflexive_and_asymmetric() {
         let a: i64 = kani::any();
         let b: i64 = kani::any();
-        kani::assume((0..=10).contains(&a) && (0..=10).contains(&b));
+        kani::assume((0..=11).contains(&a) && (0..=11).contains(&b));
         assert!(!teardown_precedes(a, a));
         if teardown_precedes(a, b) {
             assert!(!teardown_precedes(b, a));
         }
+    }
+
+    #[kani::proof]
+    fn prove_distinct_slots_always_disjoint() {
+        let sa: i64 = kani::any();
+        let sb: i64 = kani::any();
+        kani::assume(slot_valid(sa) && slot_valid(sb) && sa != sb);
+        assert!(slot_subnet_disjoint(sa, sb));
+    }
+
+    #[kani::proof]
+    fn prove_slot_cids_globally_injective() {
+        let sa: i64 = kani::any();
+        let svca: i64 = kani::any();
+        let sb: i64 = kani::any();
+        let svcb: i64 = kani::any();
+        kani::assume(slot_valid(sa) && (0..=15).contains(&svca));
+        kani::assume(slot_valid(sb) && (0..=15).contains(&svcb));
+        kani::assume(sa != sb || svca != svcb);
+        let cida = slot_guest_cid(sa, svca);
+        let cidb = slot_guest_cid(sb, svcb);
+        assert!(cida >= 116 && cidb >= 116);
+        assert!(cida != cidb);
+    }
+
+    #[kani::proof]
+    fn prove_idle_drain_never_kills_running_or_starting_slot() {
+        let active: i64 = kani::any();
+        let starting: i64 = kani::any();
+        let idle_secs: i64 = kani::any();
+        let min_idle: i64 = kani::any();
+        kani::assume(active > 0 || starting > 0);
+        assert!(!idle_drain_safe(active, starting, idle_secs, min_idle));
     }
 }
 
@@ -312,5 +440,22 @@ mod tests {
             ServiceSpec { id: 0, name: "k", layer: 0, port: 80, url: String::new(), depends_on: vec![] },
         ];
         assert!(validate_topology(&priv_port).is_err());
+    }
+
+    #[test]
+    fn ci_slot_plan_spend_and_drain_guards() {
+        assert!(spend_within_cap(300, 60, 300));
+        assert!(!spend_within_cap(301, 60, 300));
+        assert!(idle_drain_safe(0, 0, 300, 300));
+        assert!(!idle_drain_safe(1, 0, 999, 300));
+        assert!(jit_delivery_safe(true, true, true, false));
+        assert!(graviton_metal_valid(0, true, true, 0));
+
+        let p1 = build_ci_slot_plan(1, 501, "jgrant27/goast").unwrap();
+        let p2 = build_ci_slot_plan(2, 502, "LEGEND-Rail/legend").unwrap();
+        assert!(slot_subnet_disjoint(p1.slot, p2.slot));
+        assert_ne!(p1.subnet_cidr, p2.subnet_cidr);
+        assert!(format_ci_slot_plan(&p1).contains("gh-runner"));
+        assert!(build_ci_slot_plan(0, 1, "a/b").is_err());
     }
 }

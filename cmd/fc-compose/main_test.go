@@ -81,4 +81,34 @@ func TestCLI(t *testing.T) {
 	if code := run([]string{"prepare", "-kernel-dir", t.TempDir(), "-build-dir", bdir}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected 1 on missing kernel, got %d", code)
 	}
+
+	// v0.4 CI subcommands: ci-plan, ci-cfn, ci-cutover, and ci-daemon validation
+	out.Reset()
+	if code := run([]string{"ci-plan", "-slot", "2", "-job-id", "4242", "-repo", "jgrant27/goast", "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "fcbr2") || !strings.Contains(out.String(), "gh-runner") {
+		t.Fatalf("ci-plan failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := run([]string{"ci-plan", "-json", "-slot", "2", "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"172.16.2.0/24"`) {
+		t.Fatalf("ci-plan -json failed (%d): %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"ci-plan", "-slot", "99"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-plan with slot 99 to exit 1, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"ci-cfn", "-instance-type", "c9g.metal-48xl"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"c9g.metal-48xl"`) {
+		t.Fatalf("ci-cfn failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := run([]string{"ci-cfn", "-max-price-cents", "900", "-spend-cap-cents", "100"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-cfn exceeding spend cap to exit 1, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"ci-cutover"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"lucifer-goast,lucifer-goast-2"`) {
+		t.Fatalf("ci-cutover failed (%d): %s", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"ci-daemon", "-webhook-secret", ""}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-daemon without webhook secret to exit 1, got %d", code)
+	}
 }

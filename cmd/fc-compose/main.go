@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/jgrant27/fc-compose/pkg/fccompose"
 )
@@ -36,7 +39,7 @@ func printRuntimeSummary(w io.Writer, st fccompose.RuntimeState) {
 }
 
 func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
-	fmt.Fprintf(w, "\n=== fc-compose v0.2 Multi-MicroVM Cluster (%s · %s · zero_cloud=%v) ===\n", st.Runtime, st.Arch, st.ZeroCloud)
+	fmt.Fprintf(w, "\n=== fc-compose v0.4 Multi-MicroVM Cluster (%s · %s · zero_cloud=%v) ===\n", st.Runtime, st.Arch, st.ZeroCloud)
 	for _, n := range st.Nodes {
 		fmt.Fprintf(w, "  [L%d] %-16s  state=%-8s  cid=%d  pid=%-6d  healthy=%-5v  %s\n", n.Layer, n.Name, n.StateName, n.GuestCID, n.PID, n.Healthy, n.URL)
 	}
@@ -45,7 +48,7 @@ func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status> [flags]")
+		fmt.Fprintln(stderr, "usage: fc-compose <init|plan|prepare|up|down|status|logs|smoke|cluster-up|cluster-down|cluster-status|ci-plan|ci-cfn|ci-cutover|ci-daemon> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -54,6 +57,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	cwd, _ := os.Getwd()
 	def := fccompose.DefaultConfig(cwd)
+	defSpot := fccompose.DefaultGravitonSpotStackConfig()
+
 	kernelDir := fs.String("kernel-dir", def.KernelDir, "Directory containing Firecracker ARM64 Image / amd64 PVH ELF")
 	buildDir := fs.String("build-dir", def.BuildDir, "Build/state output directory")
 	arch := fs.String("arch", string(def.Arch), "Target architecture: arm64 or amd64")
@@ -61,6 +66,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 	memMiB := fs.Int64("mem-mib", def.MemMiB, "MicroVM RAM in MiB (128..4096)")
 	pgMode := fs.String("pg-mode", def.PostgresDataMode, "Postgres volume mode: persistent or ephemeral")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON")
+
+	// v0.4 Scale-to-Zero AWS Graviton Spot GitHub Actions CI flags
+	ciSlot := fs.Int64("slot", 1, "Isolated CI job bridge slot (1..64 -> fcbr<slot> 172.16.<slot>.0/24)")
+	ciJobID := fs.Int64("job-id", 1001, "GitHub Actions workflow_job ID")
+	ciRepo := fs.String("repo", "jgrant27/fc-compose", "GitHub owner/repo for CI slot plan")
+	ciInstance := fs.String("instance-type", defSpot.InstanceType, "Graviton bare-metal instance type (e.g. c8g.metal-24xl, c9g.metal-48xl)")
+	ciMaxPrice := fs.Int64("max-price-cents", defSpot.MaxPriceCentsPerHr, "Spot price ceiling in USD cents/hour")
+	ciMaxUptime := fs.Int64("max-uptime-mins", defSpot.MaxUptimeMins, "Hard dead-man shutdown timer in minutes")
+	ciSpendCap := fs.Int64("spend-cap-cents", defSpot.SpendCapCents, "Maximum total USD cents per Spot host wake cycle")
+	ciMinIdle := fs.Int64("min-idle-secs", defSpot.MinIdleSecs, "Idle seconds before scaling Graviton Spot host to zero (>=30)")
+	ciMaxSlots := fs.Int64("max-slots", defSpot.MaxSlots, "Maximum concurrent CI job slots per Graviton host (1..64)")
+	ciListen := fs.String("listen", "127.0.0.1:8787", "Listen address for fc-compose ci-daemon")
+	ciSecret := fs.String("webhook-secret", os.Getenv("FC_CI_WEBHOOK_SECRET"), "GitHub webhook HMAC secret")
+	ciToken := fs.String("github-token", os.Getenv("FC_CI_GITHUB_TOKEN"), "GitHub token for generate-jitconfig")
+	ciLabels := fs.String("labels", strings.Join(defSpot.RunnerLabels, ","), "Comma-separated runner labels accepted by ci-daemon")
+
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -120,6 +141,67 @@ func run(args []string, stdout, stderr io.Writer) int {
 		res, err = cluster.ClusterDown()
 	case "cluster-status":
 		res, err = cluster.ClusterStatus()
+	case "ci-plan":
+		var plan fccompose.CISlotPlan
+		plan, err = fccompose.BuildCISlotPlan(
+			*ciSlot,
+			*ciJobID,
+			1,
+			*ciRepo,
+			splitCSV(*ciLabels),
+			filepath.Join(*buildDir, "golden"),
+			filepath.Join(*buildDir, "ci-work"),
+			fccompose.CITopology(),
+		)
+		if err == nil {
+			if !*asJSON {
+				fmt.Fprint(stdout, fccompose.FormatCISlotPlan(plan))
+				return 0
+			}
+			res = plan
+		}
+	case "ci-cfn":
+		spotCfg := defSpot
+		spotCfg.InstanceType = *ciInstance
+		spotCfg.Arch = fccompose.Arch(*arch)
+		spotCfg.MaxPriceCentsPerHr = *ciMaxPrice
+		spotCfg.MaxUptimeMins = *ciMaxUptime
+		spotCfg.SpendCapCents = *ciSpendCap
+		spotCfg.MinIdleSecs = *ciMinIdle
+		spotCfg.MaxSlots = *ciMaxSlots
+		spotCfg.RunnerLabels = splitCSV(*ciLabels)
+		var cfn []byte
+		cfn, err = fccompose.EmitGravitonSpotCloudFormation(spotCfg)
+		if err == nil {
+			_, _ = stdout.Write(cfn)
+			return 0
+		}
+	case "ci-cutover":
+		res = fccompose.DefaultRepoLabelCutover()
+	case "ci-daemon":
+		labelMap := make(map[string]bool)
+		for _, l := range splitCSV(*ciLabels) {
+			labelMap[l] = true
+		}
+		minter := fccompose.GitHubRESTJITMinter{Token: *ciToken}
+		var daemon *fccompose.CIDaemon
+		daemon, err = fccompose.NewCIDaemon(fccompose.CIDaemonConfig{
+			WebhookSecret:  *ciSecret,
+			AcceptedLabels: labelMap,
+			MaxSlots:       *ciMaxSlots,
+			MinIdleSecs:    *ciMinIdle,
+			GoldenDir:      filepath.Join(*buildDir, "golden"),
+			WorkDir:        filepath.Join(*buildDir, "ci-work"),
+			Specs:          fccompose.CITopology(),
+		}, minter, nil)
+		if err == nil {
+			srv := &http.Server{
+				Addr:              *ciListen,
+				Handler:           daemon.Handler(),
+				ReadHeaderTimeout: 5 * time.Second,
+			}
+			err = srv.ListenAndServe()
+		}
 	default:
 		fmt.Fprintf(stderr, "fc-compose: unknown subcommand %q\n", sub)
 		return 2
@@ -141,4 +223,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	raw, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(stdout, string(raw))
 	return 0
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		t := strings.TrimSpace(p)
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

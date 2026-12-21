@@ -16,6 +16,9 @@ jobs:
       - run: go vet ./...
       - run: go test -count=1 -race -cover ./...
       - run: go run ./cmd/fc-compose plan
+      - run: go run ./cmd/fc-compose ci-plan
+      - run: go run ./cmd/fc-compose ci-cfn > /dev/null
+      - run: go run ./cmd/fc-compose ci-cutover
 
   rust:
     runs-on: ubuntu-latest
@@ -24,3 +27,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path rust/Cargo.toml --workspace
       - run: cargo run --manifest-path rust/Cargo.toml -- plan
+      - run: cargo run --manifest-path rust/Cargo.toml -- ci-plan 1 42001 jgrant27/fc-compose

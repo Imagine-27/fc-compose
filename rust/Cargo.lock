@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "fc-compose"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fc-lifecycle",
  "fc-topology",
@@ -12,8 +12,8 @@ dependencies = [
 
 [[package]]
 name = "fc-lifecycle"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "fc-topology"
-version = "0.3.0"
+version = "0.4.0"

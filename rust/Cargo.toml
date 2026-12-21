@@ -7,7 +7,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [package]
 name = "fc-compose"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-YAML MicroVM Compose for AWS Firecracker — zero external crates, forbid(unsafe_code), no_std acyclic DAG"

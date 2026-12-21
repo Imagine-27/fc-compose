@@ -1,7 +1,7 @@
 ARCH ?= arm64
 KERNEL_DIR ?= $(HOME)/sgyal-os/build/firecracker
 
-.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status
+.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover kani
 
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
@@ -11,8 +11,20 @@ test: ## Run Go + Rust tests (zero external dependencies)
 	@go test -count=1 -race -cover ./...
 	@cargo test --manifest-path rust/Cargo.toml --workspace
 
+kani: ## Run all 24 AWS Kani CBMC formal verification harnesses
+	@cargo kani --manifest-path rust/Cargo.toml --workspace
+
 rust-plan: ## Print the Zero-YAML DAG using the native Rust crate (#![forbid(unsafe_code)])
 	@cargo run --manifest-path rust/Cargo.toml -- plan
+
+ci-plan: ## Print per-job isolated CI slot bridge + multi-microVM DAG plan
+	@go run ./cmd/fc-compose ci-plan
+
+ci-cfn: ## Emit deterministic zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON
+	@go run ./cmd/fc-compose ci-cfn
+
+ci-cutover: ## Print multi-repo self-hosted runner label cutover matrix
+	@go run ./cmd/fc-compose ci-cutover
 
 init: ## Initialize a local zero-YAML fc-compose workspace
 	@go run ./cmd/fc-compose init

@@ -1,79 +1,78 @@
 # fc-compose
 
-**Zero-YAML MicroVM Compose for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, Mathematically Acyclic Boot & Teardown DAG.**
+**Zero-YAML Multi-MicroVM Compose & Ephemeral Graviton Spot CI Engine for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, 24 AWS Kani Formal Proofs.**
 
-> **Zero third-party dependencies in either language:** Use the **Rust workspace** (`rust/`, zero external Cargo crates, `#[cfg(kani)]` AWS Kani proof harnesses) **or** the **pure Go CLI** (`go >= 1.24`, zero external Go modules) — both share the exact same verified invariants. Zero Docker, zero Kubernetes, zero YAML.
+> **Zero third-party dependencies in either language:** Use the **Rust workspace** (`rust/`, zero external Cargo crates, **24 `#[cfg(kani)]` AWS Kani CBMC proof harnesses**) **or** the **pure Go CLI** (`go >= 1.24`, zero external Go modules) — both are compiled from the exact same Gospel-specified OCaml kernels (`lifecycle.{mli,ml}`, `topology.{mli,ml}`). Zero Docker, zero Kubernetes, zero YAML.
 
-AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orchestration normally forces teams into Kubernetes, `containerd`, or fragile whitespace-sensitive YAML files.
+AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orchestration and multi-service CI jobs normally force teams back into Kubernetes, `containerd`, Docker-in-VM (`dockerd`), or fragile whitespace-sensitive YAML files.
 
-`fc-compose` gives you Docker Compose ergonomics for **AWS Firecracker microVMs** — with a **compiled, cycle-free dependency DAG**, **deterministic reverse-DAG teardown**, **binary kernel header & SHA-256 verification** (ARM64 `ARM\x64` Image + amd64 `Xen` PVH ELF), and **dual-host execution** across native Linux KVM (`firecracker`) and macOS Apple Silicon (`qemu-system-aarch64` with modern VirtIO-MMIO port forwarding).
+`fc-compose` gives you Docker Compose ergonomics for **AWS Firecracker microVMs** — both **locally** (Linux KVM + macOS Apple Silicon) and as a **Scale-to-Zero AWS Graviton Bare-Metal Spot GitHub Actions CI Pipeline** (`v0.4.0`):
 
-## Why Zero YAML?
-
-- **No indentation bugs, ever.** Service layers, `depends_on` edges, port bounds, and teardown order are compiled Go predicates — a circular dependency or port collision is impossible.
-- **Zero external dependencies.** Pure Go standard library (`go.mod` has zero external `require` lines). Clone and run `make test` or `make plan` in one second.
-- **Dual-host execution.** Launches native `firecracker --no-api --config-file ...` on Linux KVM, and boots the exact same Firecracker ARM64/amd64 kernel images locally on macOS Apple Silicon with VirtIO-MMIO networking.
-- **Zero cloud lock-in.** Enforces a local-only `ZeroCloudSafe` guard so local dev stacks never accidentally touch live cloud resources.
-- **Zero-Linux & Linux kernel ready.** Works with standard Firecracker `vmlinux` / ARM64 `Image` kernels as well as bare-metal Zero-Linux microkernels (e.g., `sgyal-os`).
+- **Multi-microVM service DAG per CI job (zero Docker-in-VM):** Every GitHub Actions job boots its own isolated `fcbr<slot>` (`172.16.<slot>.0/24`) bridge running sibling `postgres`, `chain-node`, `migrate`, and `api` microVMs alongside an ephemeral `--jitconfig` `gh-runner` microVM.
+- **Secretless `virtio-vsock` JIT runner injection:** Single-use GitHub Actions `generate-jitconfig` payloads are minted in host RAM on signed `workflow_job.queued` webhooks and streamed directly over Firecracker's `virtio-vsock` Unix domain socket (`CONNECT 10443`) — no runner registration token ever touches a rootfs image, disk file, or kernel command line.
+- **Formally proved FinOps & Scale-to-Zero (`$0.00` idle cost):** ARM64 Graviton bare-metal Spot hosts (`c7g.metal`, `c8g.metal-24xl`, `c9g.metal-48xl`) arm a hard dead-man `shutdown -h +<mins>` timer on line 1 of user-data (enforcing `SpendWithinCap`), enforce zero inbound ports (`SecurityGroupIngress: []`), and self-terminate (`InstanceInitiatedShutdownBehavior: terminate`) only when `IdleDrainSafe` proves `active_slots == 0 && starting_slots == 0 && idle_secs >= min_idle_secs`.
 
 ## Quickstart
 
 ```bash
-# 1. Initialize a clean zero-YAML workspace & inspect the verified 5-layer DAG
-make init
+# 1. Inspect the verified 5-layer local microVM DAG (Go or Rust)
 make plan
+make rust-plan
 
-# 2. Verify Firecracker kernel binary headers (ARM64 ARM\x64 or amd64 Xen PVH) + SHA-256 manifest
+# 2. Inspect a per-job isolated CI slot bridge + multi-microVM DAG (fcbr<slot> 172.16.<slot>.0/24)
+make ci-plan
+cargo run --manifest-path rust/Cargo.toml -- ci-plan 3 42001 jgrant27/fc-compose
+
+# 3. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle cost)
+make ci-cfn
+
+# 4. Inspect multi-repo self-hosted runner label cutover matrix
+make ci-cutover
+
+# 5. Run Go + Rust tests and all 24 AWS Kani CBMC formal proofs
+make test
+make kani
+```
+
+## Local Multi-MicroVM Cluster Commands
+
+```bash
+# Verify Firecracker kernel binary headers (ARM64 ARM\x64 or amd64 Xen PVH) + SHA-256 manifest
 make prepare KERNEL_DIR=/path/to/firecracker-kernels
 
-# 3. Single-VM or full multi-microVM topological cluster boot (layer health gates + reverse-DAG teardown)
-make up KERNEL_DIR=/path/to/firecracker-kernels
+# Boot or tear down a multi-microVM topological cluster (layer health gates + reverse-DAG teardown)
 make cluster-up KERNEL_DIR=/path/to/firecracker-kernels
 make cluster-status
 make cluster-down
-
-# 4. Run full race-detector test suite (pure Go stdlib)
-make test
 ```
 
-## Example `fc-compose plan` Output
+## Example `fc-compose ci-plan` Output (`v0.4.0`)
 
 ```text
-=== Zero-YAML MicroVM Compose DAG (Verified Acyclic) ===
+=== Zero-YAML Ephemeral Firecracker CI Job Slot #1 (jgrant27/fc-compose job=42001) ===
+Bridge: fcbr1 (172.16.1.1/24)  Subnet: 172.16.1.0/24  Labels: [self-hosted,linux,arm64,fc-compose]
 
-[Layer 0]
-  • microvm-kernel    http://127.0.0.1:8443/                                    depends_on=[none (root)]
-
-[Layer 1]
-  • postgres          postgres://postgres@127.0.0.1:55432/app?sslmode=disable   depends_on=[microvm-kernel]
-  • chain-node        http://127.0.0.1:8545/                                    depends_on=[microvm-kernel]
-
-[Layer 2]
-  • migrate           (one-shot SQL migrations)                                 depends_on=[postgres]
-
-[Layer 3]
-  • api               http://127.0.0.1:3937/                                    depends_on=[migrate]
-  • worker            (background job worker)                                   depends_on=[migrate]
-  • notary            http://127.0.0.1:8090/                                    depends_on=[migrate]
-  • explorer          http://127.0.0.1:5100/                                    depends_on=[chain-node]
-
-[Layer 4]
-  • web-app           http://127.0.0.1:8080/                                    depends_on=[api]
-  • admin-console     http://127.0.0.1:8081/                                    depends_on=[api]
-  • edge-gateway      http://127.0.0.1:8085/                                    depends_on=[api]
-
-Teardown Order (reverse DAG): edge-gateway -> admin-console -> web-app -> explorer -> notary -> worker -> api -> migrate -> chain-node -> postgres -> microvm-kernel
+  [L0] microvm-kernel  ip=172.16.1.10  tap=tap-s1v0    cid=116  http://172.16.1.10:8443/
+  [L1] postgres        ip=172.16.1.11  tap=tap-s1v1    cid=117  postgres://172.16.1.11:55432
+  [L1] chain-node      ip=172.16.1.12  tap=tap-s1v2    cid=118  http://172.16.1.12:8545/
+  [L2] migrate         ip=172.16.1.13  tap=tap-s1v3    cid=119  (one-shot)
+  [L3] api             ip=172.16.1.14  tap=tap-s1v4    cid=120  http://172.16.1.14:3937/
+  [L4] gh-runner       ip=172.16.1.21  tap=tap-s1v11   cid=127  vsock://127:10443/jit-runner [ephemeral --jitconfig]
 ```
 
-## Formal Verification (Optional Audit Trail — Zero Extra Toolchain Required)
+## Formal Verification (24 AWS Kani CBMC Harnesses + Gospel Contracts)
 
-The core lifecycle and DAG invariants (`pkg/fccompose/lifecycle.go` and `pkg/fccompose/topology.go`) are committed as standard, dependency-free Go code. For automated-reasoning and security audits, their original formal specifications (`lifecycle.{mli,ml}` and `topology.{mli,ml}`) are checked in alongside them with full Gospel contracts covering:
+All Tier-1 lifecycle, FinOps, vsock security, and DAG isolation predicates are formally specified in Gospel (`pkg/fccompose/lifecycle.mli`, `pkg/fccompose/topology.mli` — `19/19` specified, `0` unspecified), compiled to zero-dependency Go and `#![no_std]` `#![forbid(unsafe_code)]` Rust, and model-checked over all 64-bit inputs by **AWS Kani (`cargo kani --workspace` — 24/24 harnesses verified, 0 failures)**:
 
-- `vm_config_valid` — vCPU (`1..8`), RAM (`128..4096 MiB`), and vsock guest CID (`>= 3`) bounds.
-- `kernel_header_valid` — ARM64 Linux Image magic (`ARM\x64` at `+0x38`) or amd64 `XEN_ELFNOTE_PHYS32_ENTRY` PVH note.
-- `transition_allowed` — strict microVM lifecycle state transitions (`Stopped -> Starting -> Running -> Stopping -> Stopped`, `Failed -> Stopped`).
-- `zero_cloud_safe` & `can_start_services` — offline local isolation and strict dependency boot gating.
-- `service_layer`, `dep_required`, `edge_strictly_acyclic`, `teardown_precedes`, `port_valid`, `can_boot_in_layer` — mathematical acyclicity (`layer(dep) < layer(svc)`), unprivileged port bounds, and exact reverse teardown ordering.
+- **MicroVM & Kernel Integrity (`fc-lifecycle`):** `vm_config_valid`, `kernel_header_valid` (`ARM\x64` + `Xen` PVH ELF), `transition_allowed`, `zero_cloud_safe`, `can_start_services`.
+- **Cloud FinOps, Secretless JIT & Graviton Host Safety (`fc-lifecycle`):**
+  - `spend_within_cap` — proves `max_price_cents_per_hr * max_uptime_mins <= cap_cents * 60` without 64-bit overflow.
+  - `idle_drain_safe` — proves scale-to-zero self-termination never triggers while any slot is active or starting (`active_slots == 0 && starting_slots == 0 && idle_secs >= min_idle_secs >= 30`).
+  - `jit_delivery_safe` — proves JIT runner tokens are rejected unless HMAC-verified, ephemeral, delivered strictly over `virtio-vsock`, and never persisted to disk.
+  - `graviton_metal_valid` — enforces ARM64 `.metal` KVM hardware, Spot terminate-on-shutdown, and `0` inbound network ports.
+- **Acyclic Multi-MicroVM DAG & 64-Slot Non-Interference (`fc-topology` + `fc-compose`):**
+  - `service_layer`, `dep_required`, `edge_strictly_acyclic`, `teardown_precedes`, `port_valid`, `can_boot_in_layer`.
+  - `slot_valid`, `slot_subnet_octet`, `slot_subnet_disjoint`, `slot_guest_cid` — proves every distinct slot pair `(a != b)` in `1..64` receives disjoint `172.16.<slot>.0/24` subnets and globally injective `virtio-vsock` Guest CIDs (`100 + slot * 16 + svc_id`).
 
 ## License
 
