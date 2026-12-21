@@ -140,7 +140,7 @@ func startRealOrStubPostgres(cfg guestConfig) {
 		_ = exec.Command("mkdir", "-p", "/run/postgresql").Run()
 		_ = exec.Command("chown", "-R", "postgres:postgres", "/run/postgresql").Run()
 		initCmd := fmt.Sprintf("%s/initdb -D %s --auth=trust --no-locale --encoding=UTF8", pgBin, pgData)
-		if err := exec.Command("su", "-", "postgres", "-c", initCmd).Run(); err == nil {
+		if err := exec.Command("su", "-s", "/bin/sh", "postgres", "-c", initCmd).Run(); err == nil {
 			confPath := filepath.Join(pgData, "postgresql.conf")
 			f, ferr := os.OpenFile(confPath, os.O_APPEND|os.O_WRONLY, 0o600)
 			if ferr == nil {
@@ -150,10 +150,10 @@ func startRealOrStubPostgres(cfg guestConfig) {
 			hbaPath := filepath.Join(pgData, "pg_hba.conf")
 			_ = os.WriteFile(hbaPath, []byte("local all all trust\nhost all all 0.0.0.0/0 trust\nhost all all ::/0 trust\n"), 0o600)
 			startCmd := fmt.Sprintf("%s/pg_ctl -D %s -l /scratch/postgres.log -w start", pgBin, pgData)
-			if err := exec.Command("su", "-", "postgres", "-c", startCmd).Run(); err == nil {
+			if err := exec.Command("su", "-s", "/bin/sh", "postgres", "-c", startCmd).Run(); err == nil {
 				setupSQL := fmt.Sprintf("%s/psql -p %d -U postgres -c \"CREATE ROLE enigma WITH SUPERUSER LOGIN PASSWORD 'enigma';\" && %s/createdb -p %d -U postgres -O enigma enigma && %s/createdb -p %d -U postgres -O enigma enigma_test && %s/createdb -p %d -U postgres app",
 					pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port)
-				_ = exec.Command("su", "-", "postgres", "-c", setupSQL).Run()
+				_ = exec.Command("su", "-s", "/bin/sh", "postgres", "-c", setupSQL).Run()
 				fmt.Printf("FC_SERVICE_READY service=postgres engine=postgresql addr=0.0.0.0:%d\n", cfg.Port)
 				select {}
 			}
