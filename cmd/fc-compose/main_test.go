@@ -136,7 +136,11 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("expected ci-exec with vcpu=0 to exit 1, got %d", code)
 	}
 	out.Reset()
-	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-cmd", ""}, &out, &errBuf); code == 0 {
+	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-scratch-mib", "128", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected ci-exec with scratch-mib < 512 to exit 1, got %d", code)
+	}
+	out.Reset()
+	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-scratch-mib", "8192", "-cmd", ""}, &out, &errBuf); code == 0 {
 		t.Fatal("expected ci-exec with empty -cmd to exit non-zero")
 	}
 	out.Reset()
