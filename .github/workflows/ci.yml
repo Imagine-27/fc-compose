@@ -7,7 +7,7 @@ on:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.FC_RUNNER_MODE == 'aws-spot' && '["self-hosted","fc-aws-spot"]' || vars.FC_RUNNER_MODE == 'local-fc' && '["self-hosted","fc-local"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,7 +21,7 @@ jobs:
       - run: go run ./cmd/fc-compose ci-cutover
 
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.FC_RUNNER_MODE == 'aws-spot' && '["self-hosted","fc-aws-spot"]' || vars.FC_RUNNER_MODE == 'local-fc' && '["self-hosted","fc-local"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
