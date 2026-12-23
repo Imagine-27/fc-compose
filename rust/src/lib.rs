@@ -451,7 +451,7 @@ mod tests {
         assert!(jit_delivery_safe(true, true, true, false));
         assert!(graviton_metal_valid(0, true, true, 0));
 
-        let p1 = build_ci_slot_plan(1, 501, "jgrant27/goast").unwrap();
+        let p1 = build_ci_slot_plan(1, 501, "Imagine-27/compiler").unwrap();
         let p2 = build_ci_slot_plan(2, 502, "Imagine-27/fc-cloud").unwrap();
         assert!(slot_subnet_disjoint(p1.slot, p2.slot));
         assert_ne!(p1.subnet_cidr, p2.subnet_cidr);

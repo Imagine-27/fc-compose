@@ -84,7 +84,7 @@ func TestCLI(t *testing.T) {
 
 	// v0.4 CI subcommands: ci-plan, ci-cfn, ci-cutover, and ci-daemon validation
 	out.Reset()
-	if code := run([]string{"ci-plan", "-slot", "2", "-job-id", "4242", "-repo", "jgrant27/goast", "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "fcbr2") || !strings.Contains(out.String(), "gh-runner") {
+	if code := run([]string{"ci-plan", "-slot", "2", "-job-id", "4242", "-repo", "Imagine-27/compiler", "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "fcbr2") || !strings.Contains(out.String(), "gh-runner") {
 		t.Fatalf("ci-plan failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
 	out.Reset()
@@ -104,7 +104,7 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("expected ci-cfn exceeding spend cap to exit 1, got %d", code)
 	}
 	out.Reset()
-	if code := run([]string{"ci-cutover"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"lucifer-goast,lucifer-goast-2"`) {
+	if code := run([]string{"ci-cutover"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), `"workstation-compiler,workstation-compiler-2"`) {
 		t.Fatalf("ci-cutover failed (%d): %s", code, out.String())
 	}
 	out.Reset()

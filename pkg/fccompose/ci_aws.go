@@ -284,7 +284,7 @@ func EmitGravitonSpotCloudFormation(c GravitonSpotStackConfig) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
-// RepoLabelMapping records the cutover from retired laptop self-hosted runners (lucifer-*) to Graviton fc-compose (#6).
+// RepoLabelMapping records the cutover from retired workstation self-hosted runners (workstation-*) to Graviton fc-compose (#6).
 type RepoLabelMapping struct {
 	Repo              string   `json:"repo"`
 	RetiredHostRunner string   `json:"retired_host_runner"`
@@ -294,7 +294,7 @@ type RepoLabelMapping struct {
 	RequiresMacOSHost bool     `json:"requires_macos_host,omitempty"`
 }
 
-// DefaultRunnerCutoverLabels returns the complete multi-repo CI label set migrated off lucifer (#6).
+// DefaultRunnerCutoverLabels returns the complete multi-repo CI label set migrated off local workstation runners (#6).
 func DefaultRunnerCutoverLabels() []string {
 	return []string{
 		"self-hosted",
@@ -303,70 +303,70 @@ func DefaultRunnerCutoverLabels() []string {
 		"fc-graviton",
 		"fc-compose-ci",
 		"fc-cloud-ci",
-		"goast-ci",
-		"fst-ci",
-		"sgyal-ci",
-		"chi-reclaim-ci",
+		"compiler-ci",
+		"storage-ci",
+		"runtime-ci",
+		"ledger-ci",
 	}
 }
 
-// DefaultRepoLabelCutover enumerates all active code repositories migrated off lucifer laptop runners (#6).
+// DefaultRepoLabelCutover enumerates all active code repositories migrated off local workstation runners (#6).
 func DefaultRepoLabelCutover() []RepoLabelMapping {
 	return []RepoLabelMapping{
 		{
 			Repo:              "Imagine-27/fc-compose",
-			RetiredHostRunner: "lucifer-fc-compose",
+			RetiredHostRunner: "workstation-fc-compose",
 			RunsOnLabels:      []string{"self-hosted", "fc-compose-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "fc-compose-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
 			Repo:              "Imagine-27/fc-cloud",
-			RetiredHostRunner: "lucifer-fc-cloud",
+			RetiredHostRunner: "workstation-fc-cloud",
 			RunsOnLabels:      []string{"self-hosted", "fc-cloud-ci"},
 			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "fc-cloud-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "jgrant27/goast",
-			RetiredHostRunner: "lucifer-goast,lucifer-goast-2",
-			RunsOnLabels:      []string{"self-hosted", "goast-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "goast-ci"},
+			Repo:              "Imagine-27/compiler",
+			RetiredHostRunner: "workstation-compiler,workstation-compiler-2",
+			RunsOnLabels:      []string{"self-hosted", "compiler-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "compiler-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "jgrant27/fst",
-			RetiredHostRunner: "lucifer-fst",
-			RunsOnLabels:      []string{"self-hosted", "fst-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "fst-ci"},
+			Repo:              "Imagine-27/storage",
+			RetiredHostRunner: "workstation-storage",
+			RunsOnLabels:      []string{"self-hosted", "storage-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "storage-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "jgrant27/sgyal",
-			RetiredHostRunner: "lucifer-sgyal",
-			RunsOnLabels:      []string{"self-hosted", "sgyal-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "sgyal-ci"},
+			Repo:              "Imagine-27/runtime",
+			RetiredHostRunner: "workstation-runtime",
+			RunsOnLabels:      []string{"self-hosted", "runtime-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "runtime-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "jgrant27/sgyal-os",
-			RetiredHostRunner: "lucifer-sgyal",
-			RunsOnLabels:      []string{"self-hosted", "sgyal-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "sgyal-ci"},
+			Repo:              "Imagine-27/kernel",
+			RetiredHostRunner: "workstation-kernel",
+			RunsOnLabels:      []string{"self-hosted", "runtime-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "runtime-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "jgrant27/chi-reclaim",
-			RetiredHostRunner: "lucifer-chi-reclaim",
-			RunsOnLabels:      []string{"self-hosted", "chi-reclaim-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "chi-reclaim-ci"},
+			Repo:              "Imagine-27/ledger",
+			RetiredHostRunner: "workstation-ledger",
+			RunsOnLabels:      []string{"self-hosted", "ledger-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "ledger-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 		},
 		{
-			Repo:              "Imagine-27/sgyal-desktop",
-			RetiredHostRunner: "lucifer-sgyal-mac",
-			RunsOnLabels:      []string{"self-hosted", "macOS", "ARM64", "sgyal-ci"},
-			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "sgyal-ci"},
+			Repo:              "Imagine-27/desktop",
+			RetiredHostRunner: "workstation-desktop-mac",
+			RunsOnLabels:      []string{"self-hosted", "macOS", "ARM64", "runtime-ci"},
+			JITRunnerLabels:   []string{"self-hosted", "linux", "arm64", "fc-graviton", "runtime-ci"},
 			TargetPool:        "fc-compose-graviton-spot",
 			RequiresMacOSHost: true,
 		},

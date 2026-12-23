@@ -83,4 +83,4 @@ All Tier-1 lifecycle, FinOps, vsock security, and DAG isolation predicates are f
 
 Apache License 2.0 — see [LICENSE](LICENSE).
 
-Built by Justin Grant (Seattle Amazon.com & AWS EC2 alumni).
+Built by Imagine 27.

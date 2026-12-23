@@ -112,7 +112,7 @@ func TestCISlotPlanVMConfigsAndAllocator(t *testing.T) {
 	golden := filepath.Join(tmp, "golden")
 	work := filepath.Join(tmp, "work")
 
-	plan, err := BuildCISlotPlan(3, 98765, 555, "Imagine-27/fc-compose", []string{"self-hosted", "goast-ci"}, golden, work, nil)
+	plan, err := BuildCISlotPlan(3, 98765, 555, "Imagine-27/fc-compose", []string{"self-hosted", "compiler-ci"}, golden, work, nil)
 	if err != nil {
 		t.Fatalf("BuildCISlotPlan: %v", err)
 	}
@@ -173,19 +173,19 @@ func TestCISlotPlanVMConfigsAndAllocator(t *testing.T) {
 		t.Fatal("expected jobID=0 to fail")
 	}
 	t0 := time.Date(2026, 12, 21, 17, 0, 0, 0, time.UTC)
-	s1, err := alloc.Acquire(101, "jgrant27/goast", t0)
+	s1, err := alloc.Acquire(101, "Imagine-27/compiler", t0)
 	if err != nil || s1 != 1 {
 		t.Fatalf("expected slot 1, got %d err=%v", s1, err)
 	}
 	// Idempotent re-acquire for same jobID
-	if s1Again, err := alloc.Acquire(101, "jgrant27/goast", t0); err != nil || s1Again != 1 {
+	if s1Again, err := alloc.Acquire(101, "Imagine-27/compiler", t0); err != nil || s1Again != 1 {
 		t.Fatalf("expected idempotent slot 1, got %d err=%v", s1Again, err)
 	}
 	s2, err := alloc.Acquire(102, "Imagine-27/fc-cloud", t0)
 	if err != nil || s2 != 2 {
 		t.Fatalf("expected slot 2, got %d err=%v", s2, err)
 	}
-	if _, err := alloc.Acquire(103, "jgrant27/fst", t0); err == nil {
+	if _, err := alloc.Acquire(103, "Imagine-27/storage", t0); err == nil {
 		t.Fatal("expected third concurrent job on 2-slot allocator to return busy error")
 	}
 	if err := alloc.MarkRunning(s1); err != nil {
@@ -243,7 +243,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 
 	daemon, err := NewCIDaemon(CIDaemonConfig{
 		WebhookSecret:  "top-secret-hmac",
-		AcceptedLabels: map[string]bool{"goast-ci": true, "fc-cloud-ci": true},
+		AcceptedLabels: map[string]bool{"compiler-ci": true, "fc-cloud-ci": true},
 		MaxSlots:       4,
 		MinIdleSecs:    300,
 		GoldenDir:      filepath.Join(tmp, "golden"),
@@ -275,7 +275,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 	}
 
 	// Signed workflow_job.queued boots isolated slot #1 and mints JIT config
-	qBody := []byte(`{"action":"queued","workflow_job":{"id":777,"run_id":88,"name":"prove","labels":["self-hosted","goast-ci"]},"repository":{"full_name":"jgrant27/goast"}}`)
+	qBody := []byte(`{"action":"queued","workflow_job":{"id":777,"run_id":88,"name":"prove","labels":["self-hosted","compiler-ci"]},"repository":{"full_name":"Imagine-27/compiler"}}`)
 	qReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/webhook/github", bytes.NewReader(qBody))
 	qReq.Header.Set("X-GitHub-Event", "workflow_job")
 	qReq.Header.Set("X-Hub-Signature-256", signWebhookBody("top-secret-hmac", qBody))
@@ -303,7 +303,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 	}
 
 	// Signed workflow_job.completed tears down slot #1, and after 300s idle_drain_ready becomes true
-	cBody := []byte(`{"action":"completed","workflow_job":{"id":777,"run_id":88,"labels":["self-hosted","goast-ci"]},"repository":{"full_name":"jgrant27/goast"}}`)
+	cBody := []byte(`{"action":"completed","workflow_job":{"id":777,"run_id":88,"labels":["self-hosted","compiler-ci"]},"repository":{"full_name":"Imagine-27/compiler"}}`)
 	cReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/webhook/github", bytes.NewReader(cBody))
 	cReq.Header.Set("X-GitHub-Event", "workflow_job")
 	cReq.Header.Set("X-Hub-Signature-256", signWebhookBody("top-secret-hmac", cBody))
@@ -356,7 +356,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 	if err := inj.InjectJIT(context.Background(), sockPath, 10443, JITRunnerPayload{
 		Slot:             1,
 		JobID:            777,
-		Repo:             "jgrant27/goast",
+		Repo:             "Imagine-27/compiler",
 		RunnerName:       "fc-graviton-s01",
 		EncodedJITConfig: "SECRET_IN_RAM_ONLY",
 		Ephemeral:        false, // non-ephemeral must be rejected by JitDeliverySafe!
@@ -367,7 +367,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 	if err := inj.InjectJIT(context.Background(), sockPath, 10443, JITRunnerPayload{
 		Slot:             1,
 		JobID:            777,
-		Repo:             "jgrant27/goast",
+		Repo:             "Imagine-27/compiler",
 		RunnerName:       "fc-graviton-s01",
 		EncodedJITConfig: "SECRET_IN_RAM_ONLY",
 		Ephemeral:        true,
@@ -434,14 +434,14 @@ func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 	// Multi-repo label cutover table (#6): 8 total code repos (7 Linux Firecracker fleet + 1 macOS-flagged desktop repo)
 	cutover := DefaultRepoLabelCutover()
 	if len(cutover) != 8 {
-		t.Fatalf("expected 8 migrated repos from lucifer, got %d", len(cutover))
+		t.Fatalf("expected 8 migrated repos from workstation, got %d", len(cutover))
 	}
 	fleet := DefaultCodeRepoFleet()
 	if len(fleet) != 7 {
 		t.Fatalf("expected 7 Linux Firecracker code repos, got %d", len(fleet))
 	}
 	for _, row := range cutover {
-		if !strings.HasPrefix(row.RetiredHostRunner, "lucifer-") || row.TargetPool != "fc-compose-graviton-spot" {
+		if !strings.HasPrefix(row.RetiredHostRunner, "workstation-") || row.TargetPool != "fc-compose-graviton-spot" {
 			t.Fatalf("unexpected cutover row: %+v", row)
 		}
 	}
@@ -458,7 +458,7 @@ func TestCIEdgeCasesAndErrorPaths(t *testing.T) {
 
 	// GitHubRESTJITMinter error branches
 	ctx := context.Background()
-	if _, err := (GitHubRESTJITMinter{}).MintJITConfig(ctx, "jgrant27/goast", "r1", []string{"self-hosted"}); err == nil {
+	if _, err := (GitHubRESTJITMinter{}).MintJITConfig(ctx, "Imagine-27/compiler", "r1", []string{"self-hosted"}); err == nil {
 		t.Fatal("missing token must fail")
 	}
 	if _, err := (GitHubRESTJITMinter{Token: "t"}).MintJITConfig(ctx, "badrepo", "r1", nil); err == nil {
@@ -481,15 +481,15 @@ func TestCIEdgeCasesAndErrorPaths(t *testing.T) {
 	defer badGH.Close()
 
 	m := GitHubRESTJITMinter{BaseURL: badGH.URL, Token: "tok"}
-	if _, err := m.MintJITConfig(ctx, "jgrant27/goast", "r1", []string{"self-hosted"}); err == nil {
+	if _, err := m.MintJITConfig(ctx, "Imagine-27/compiler", "r1", []string{"self-hosted"}); err == nil {
 		t.Fatal("expected HTTP 500 error")
 	}
 	mode = "badjson"
-	if _, err := m.MintJITConfig(ctx, "jgrant27/goast", "r1", []string{"self-hosted"}); err == nil {
+	if _, err := m.MintJITConfig(ctx, "Imagine-27/compiler", "r1", []string{"self-hosted"}); err == nil {
 		t.Fatal("expected invalid JSON error")
 	}
 	mode = "empty"
-	if _, err := m.MintJITConfig(ctx, "jgrant27/goast", "r1", []string{"self-hosted"}); err == nil {
+	if _, err := m.MintJITConfig(ctx, "Imagine-27/compiler", "r1", []string{"self-hosted"}); err == nil {
 		t.Fatal("expected empty encoded_jit_config error")
 	}
 
@@ -574,21 +574,21 @@ func TestCIEdgeCasesAndErrorPaths(t *testing.T) {
 		t.Fatalf("expected 200 noop for in_progress, got %d", code)
 	}
 	// Backend bootErr triggers 500 and releases slot
-	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":10,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"jgrant27/goast"}}`); code != http.StatusInternalServerError {
+	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":10,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"Imagine-27/compiler"}}`); code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 when backend fails, got %d", code)
 	}
 	// Minter error triggers 502 and releases slot
 	d.Minter = m
-	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":11,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"jgrant27/goast"}}`); code != http.StatusBadGateway {
+	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":11,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"Imagine-27/compiler"}}`); code != http.StatusBadGateway {
 		t.Fatalf("expected 502 when minter fails, got %d", code)
 	}
 	// Boot 1 slot cleanly, then verify 2nd concurrent job returns 503 busy
 	backend.bootErr = nil
 	d.Minter = okMinter
-	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":12,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"jgrant27/goast"}}`); code != http.StatusCreated {
+	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":12,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"Imagine-27/compiler"}}`); code != http.StatusCreated {
 		t.Fatalf("expected 201 on slot 1, got %d", code)
 	}
-	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":13,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"jgrant27/fst"}}`); code != http.StatusServiceUnavailable {
+	if code := postSigned("workflow_job", `{"action":"queued","workflow_job":{"id":13,"run_id":1,"labels":["self-hosted"]},"repository":{"full_name":"Imagine-27/storage"}}`); code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when all slots busy, got %d", code)
 	}
 
@@ -747,7 +747,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 7 {
 		t.Fatalf("unexpected smoke report: %+v", rep)
 	}
-	if got := LabelsForRepo("jgrant27/chi-reclaim"); len(got) == 0 || got[len(got)-1] != "chi-reclaim-ci" {
+	if got := LabelsForRepo("Imagine-27/ledger"); len(got) == 0 || got[len(got)-1] != "ledger-ci" {
 		t.Fatalf("unexpected LabelsForRepo(chi-reclaim): %v", got)
 	}
 	if got := LabelsForRepo("unknown/repo"); len(got) != 4 {
@@ -886,7 +886,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if _, err := poller1.PollOnce(context.Background()); err == nil {
 		t.Fatal("expected minter failure to release slot and return error")
 	}
-	_, _ = poller1.Allocator.Acquire(1111, "jgrant27/goast", time.Now())
+	_, _ = poller1.Allocator.Acquire(1111, "Imagine-27/compiler", time.Now())
 	poller1.Minter = minter
 	if busyBooted, err := poller1.PollOnce(context.Background()); err != nil || len(busyBooted) != 0 {
 		t.Fatalf("expected busy 1-slot poller to defer queued jobs cleanly: booted=%+v err=%v", busyBooted, err)
@@ -909,7 +909,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if kperr != nil || kvm.OnSlotExited == nil {
 		t.Fatalf("expected KVM poller to wire OnSlotExited: err=%v", kperr)
 	}
-	_, _ = kvmPoller.Allocator.Acquire(8801, "jgrant27/fst", time.Now())
+	_, _ = kvmPoller.Allocator.Acquire(8801, "Imagine-27/storage", time.Now())
 	kvm.OnSlotExited(CISlotPlan{Slot: 1, JobID: 8801})
 	doneLog := filepath.Join(tmp, "runner-done.log")
 	_ = os.WriteFile(doneLog, []byte("FC_RUNNER_EXEC_DONE slot=1 job=8801\n"), 0o644)
@@ -933,11 +933,11 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 		t.Fatalf("NewSlotAllocator(1): %v", serr)
 	}
 	shardedAlloc.SetMinSlot(4)
-	gotSlot, aerr := shardedAlloc.Acquire(9401, "jgrant27/sgyal-os", time.Now())
+	gotSlot, aerr := shardedAlloc.Acquire(9401, "Imagine-27/kernel", time.Now())
 	if aerr != nil || gotSlot != 4 {
 		t.Fatalf("expected SetMinSlot(4) on maxSlots=1 to allocate slot 4 (never clobbering slot 1), got slot=%d err=%v", gotSlot, aerr)
 	}
-	if _, busyErr := shardedAlloc.Acquire(9402, "jgrant27/fst", time.Now()); busyErr == nil {
+	if _, busyErr := shardedAlloc.Acquire(9402, "Imagine-27/storage", time.Now()); busyErr == nil {
 		t.Fatal("expected single-slot shard [4..4] to reject second concurrent lease")
 	}
 
@@ -946,12 +946,12 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if len(singleSpecs) != 1 || singleSpecs[0].ID != ServiceIDGHRunner {
 		t.Fatalf("expected 1-node gh-runner topology, got %+v", singleSpecs)
 	}
-	if len(TopologyForRepo("jgrant27/sgyal-os")) != 1 || len(TopologyForRepo("Imagine-27/fc-cloud")) != 6 {
-		t.Fatalf("unexpected TopologyForRepo sizes: sgyal-os=%d fc-cloud=%d", len(TopologyForRepo("jgrant27/sgyal-os")), len(TopologyForRepo("Imagine-27/fc-cloud")))
+	if len(TopologyForRepo("Imagine-27/kernel")) != 1 || len(TopologyForRepo("Imagine-27/fc-cloud")) != 6 {
+		t.Fatalf("unexpected TopologyForRepo sizes: sgyal-os=%d fc-cloud=%d", len(TopologyForRepo("Imagine-27/kernel")), len(TopologyForRepo("Imagine-27/fc-cloud")))
 	}
 
 	// Verify RunCIExec (in-cloud /dev/kvm Firecracker microVM command streaming over virtio-vsock 10443)
-	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56001, "jgrant27/sgyal-os", golden, work, "", "   ", nil); err == nil || code != 2 {
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56001, "Imagine-27/kernel", golden, work, "", "   ", nil); err == nil || code != 2 {
 		t.Fatalf("expected empty execCmd to return code=2 error, got code=%d err=%v", code, err)
 	}
 	wsDir := filepath.Join(tmp, "ws")
@@ -960,7 +960,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	var execOut bytes.Buffer
 	kvm.ScratchSizeMiB = 1
 	kvm.ExportDir = filepath.Join(tmp, "exported")
-	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "jgrant27/sgyal-os", golden, work, wsDir, "go test ./...", &execOut)
+	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "Imagine-27/kernel", golden, work, wsDir, "go test ./...", &execOut)
 	kvm.ExportDir = ""
 	if execErr != nil || execCode != 0 || !execRep.TornDown || execRep.MicroVMCount != 1 {
 		t.Fatalf("RunCIExec failed: code=%d err=%v rep=%+v", execCode, execErr, execRep)
@@ -970,14 +970,14 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	}
 	cctx, ccancel := context.WithCancel(context.Background())
 	ccancel()
-	if _, code, err := RunCIExec(cctx, kvm, 99, 56003, "jgrant27/sgyal-os", golden, work, "", "echo hi", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(cctx, kvm, 99, 56003, "Imagine-27/kernel", golden, work, "", "echo hi", nil); err == nil || code == 0 {
 		t.Fatal("expected invalid slot 99 in RunCIExec to fail")
 	}
-	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56004, "jgrant27/sgyal-os", filepath.Join(tmp, "missing-golden"), work, "", "echo hi", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56004, "Imagine-27/kernel", filepath.Join(tmp, "missing-golden"), work, "", "echo hi", nil); err == nil || code == 0 {
 		t.Fatal("expected missing golden dir in RunCIExec to fail")
 	}
 	kvm.ScratchSizeMiB = 0
-	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "jgrant27/sgyal-os", golden, work, "", "echo never", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "Imagine-27/kernel", golden, work, "", "echo never", nil); err == nil || code == 0 {
 		t.Fatal("expected cancelled context in RunCIExec to fail")
 	}
 }
