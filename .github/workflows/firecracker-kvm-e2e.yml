@@ -9,7 +9,7 @@ on:
 jobs:
   firecracker-kvm-slot-e2e:
     name: Live 6-MicroVM Firecracker v1.19.0 /dev/kvm + virtio-vsock JIT E2E
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.FC_RUNNER_MODE == 'aws-spot' && '["self-hosted","fc-aws-spot"]' || vars.FC_RUNNER_MODE == 'local-fc' && '["self-hosted","fc-local"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
 
