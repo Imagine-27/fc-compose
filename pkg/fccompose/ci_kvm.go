@@ -601,7 +601,7 @@ func DefaultCodeRepoFleet() []RepoLabelMapping {
 // TopologyForRepo selects SingleVMRunnerTopology for pure unit/compiler repos and full CITopology for multi-service DB/chain repos.
 func TopologyForRepo(repo string) []ServiceSpec {
 	switch strings.ToLower(strings.TrimSpace(repo)) {
-	case "legend-rail/legend", "jgrant27/legend27", "legend-rail/enigma", "legend-rail/legend-id-sidecar", "jgrant27/chi-reclaim", "jgrant27/fc-compose":
+	case "imagine-27/fc-compose", "imagine-27/fc-cloud", "jgrant27/chi-reclaim":
 		return CITopology()
 	default:
 		return SingleVMRunnerTopology()

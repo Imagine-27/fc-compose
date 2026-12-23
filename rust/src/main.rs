@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         "ci-plan" => {
             let mut slot = 1_i64;
             let mut job_id = 42001_i64;
-            let mut repo = String::from("jgrant27/fc-compose");
+            let mut repo = String::from("Imagine-27/fc-compose");
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {

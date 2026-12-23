@@ -52,14 +52,14 @@ jobs:
 
           go build -o /tmp/fc-e2e/bin/fc-compose ./cmd/fc-compose
 
-      - name: Boot Slot #1 (fcbr1 172.16.1.0/24 · LEGEND-Rail/legend) — 6 KVM MicroVMs + virtio-vsock 10443 JIT Proof
+      - name: Boot Slot #1 (fcbr1 172.16.1.0/24 · Imagine-27/fc-cloud) — 6 KVM MicroVMs + virtio-vsock 10443 JIT Proof
         run: |
           set -euo pipefail
           sudo sysctl -w net.ipv4.ip_forward=1
           sudo /tmp/fc-e2e/bin/fc-compose ci-smoke \
             -slot 1 \
             -job-id 42001 \
-            -repo LEGEND-Rail/legend \
+            -repo Imagine-27/fc-cloud \
             -fc-bin /tmp/fc-e2e/bin/firecracker \
             -kernel-path /tmp/fc-e2e/kernel/vmlinux \
             -golden-dir /tmp/fc-e2e/golden \

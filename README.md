@@ -22,7 +22,7 @@ make rust-plan
 
 # 2. Inspect a per-job isolated CI slot bridge + multi-microVM DAG (fcbr<slot> 172.16.<slot>.0/24)
 make ci-plan
-cargo run --manifest-path rust/Cargo.toml -- ci-plan --slot 3 --job 42001 --repo jgrant27/fc-compose
+cargo run --manifest-path rust/Cargo.toml -- ci-plan --slot 3 --job 42001 --repo Imagine-27/fc-compose
 
 # 3. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle cost)
 make ci-cfn
@@ -32,7 +32,7 @@ make ci-cutover
 make ci-fleet
 
 # 5. Run live 6-microVM /dev/kvm Firecracker v1.19.0 + virtio-vsock 10443 E2E smoke test (Linux KVM root)
-sudo ./fc-compose ci-smoke -slot 1 -job-id 42001 -repo jgrant27/fc-compose
+sudo ./fc-compose ci-smoke -slot 1 -job-id 42001 -repo Imagine-27/fc-compose
 
 # 6. Run Go + Rust tests and all 24 AWS Kani CBMC formal proofs
 make test
@@ -54,7 +54,7 @@ make cluster-down
 ## Example `fc-compose ci-plan` Output (`v0.4.0`)
 
 ```text
-=== Zero-YAML Ephemeral Firecracker CI Job Slot #1 (jgrant27/fc-compose job=42001) ===
+=== Zero-YAML Ephemeral Firecracker CI Job Slot #1 (Imagine-27/fc-compose job=42001) ===
 Bridge: fcbr1 (172.16.1.1/24)  Subnet: 172.16.1.0/24  Labels: [self-hosted,linux,arm64,fc-compose]
 
   [L0] microvm-kernel  ip=172.16.1.10  tap=tap-s1v0    cid=116  http://172.16.1.10:8443/

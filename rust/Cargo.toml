@@ -11,7 +11,7 @@ version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-YAML MicroVM Compose for AWS Firecracker — zero external crates, forbid(unsafe_code), no_std acyclic DAG"
-repository = "https://github.com/jgrant27/fc-compose"
+repository = "https://github.com/Imagine-27/fc-compose"
 
 [dependencies]
 fc-lifecycle = { path = "crates/fc-lifecycle" }

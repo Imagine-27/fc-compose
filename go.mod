@@ -1,3 +1,3 @@
-module github.com/jgrant27/fc-compose
+module github.com/Imagine-27/fc-compose
 
 go 1.24

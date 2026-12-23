@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jgrant27/fc-compose/pkg/fccompose"
+	"github.com/Imagine-27/fc-compose/pkg/fccompose"
 )
 
 func main() {
@@ -70,7 +70,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// v0.4 Scale-to-Zero AWS Graviton Spot GitHub Actions CI flags
 	ciSlot := fs.Int64("slot", 1, "Isolated CI job bridge slot (1..64 -> fcbr<slot> 172.16.<slot>.0/24)")
 	ciJobID := fs.Int64("job-id", 1001, "GitHub Actions workflow_job ID")
-	ciRepo := fs.String("repo", "jgrant27/fc-compose", "GitHub owner/repo for CI slot plan")
+	ciRepo := fs.String("repo", "Imagine-27/fc-compose", "GitHub owner/repo for CI slot plan")
 	ciInstance := fs.String("instance-type", defSpot.InstanceType, "Graviton bare-metal instance type (e.g. c8g.metal-24xl, c9g.metal-48xl)")
 	ciMaxPrice := fs.Int64("max-price-cents", defSpot.MaxPriceCentsPerHr, "Spot price ceiling in USD cents/hour")
 	ciMaxUptime := fs.Int64("max-uptime-mins", defSpot.MaxUptimeMins, "Hard dead-man shutdown timer in minutes")

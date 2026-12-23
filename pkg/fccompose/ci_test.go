@@ -112,7 +112,7 @@ func TestCISlotPlanVMConfigsAndAllocator(t *testing.T) {
 	golden := filepath.Join(tmp, "golden")
 	work := filepath.Join(tmp, "work")
 
-	plan, err := BuildCISlotPlan(3, 98765, 555, "jgrant27/fc-compose", []string{"self-hosted", "goast-ci"}, golden, work, nil)
+	plan, err := BuildCISlotPlan(3, 98765, 555, "Imagine-27/fc-compose", []string{"self-hosted", "goast-ci"}, golden, work, nil)
 	if err != nil {
 		t.Fatalf("BuildCISlotPlan: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestCISlotPlanVMConfigsAndAllocator(t *testing.T) {
 	if s1Again, err := alloc.Acquire(101, "jgrant27/goast", t0); err != nil || s1Again != 1 {
 		t.Fatalf("expected idempotent slot 1, got %d err=%v", s1Again, err)
 	}
-	s2, err := alloc.Acquire(102, "LEGEND-Rail/legend", t0)
+	s2, err := alloc.Acquire(102, "Imagine-27/fc-cloud", t0)
 	if err != nil || s2 != 2 {
 		t.Fatalf("expected slot 2, got %d err=%v", s2, err)
 	}
@@ -243,7 +243,7 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 
 	daemon, err := NewCIDaemon(CIDaemonConfig{
 		WebhookSecret:  "top-secret-hmac",
-		AcceptedLabels: map[string]bool{"goast-ci": true, "legend-ci": true},
+		AcceptedLabels: map[string]bool{"goast-ci": true, "fc-cloud-ci": true},
 		MaxSlots:       4,
 		MinIdleSecs:    300,
 		GoldenDir:      filepath.Join(tmp, "golden"),
@@ -431,14 +431,14 @@ func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 		t.Fatal("expected open SSH inbound port to be rejected by GravitonMetalValid")
 	}
 
-	// Multi-repo label cutover table (#6): 15 total code repos (14 Linux Firecracker fleet + 1 macOS-flagged wayside)
+	// Multi-repo label cutover table (#6): 8 total code repos (7 Linux Firecracker fleet + 1 macOS-flagged desktop repo)
 	cutover := DefaultRepoLabelCutover()
-	if len(cutover) != 15 {
-		t.Fatalf("expected 15 migrated repos from lucifer, got %d", len(cutover))
+	if len(cutover) != 8 {
+		t.Fatalf("expected 8 migrated repos from lucifer, got %d", len(cutover))
 	}
 	fleet := DefaultCodeRepoFleet()
-	if len(fleet) != 14 {
-		t.Fatalf("expected 14 Linux Firecracker code repos, got %d", len(fleet))
+	if len(fleet) != 7 {
+		t.Fatalf("expected 7 Linux Firecracker code repos, got %d", len(fleet))
 	}
 	for _, row := range cutover {
 		if !strings.HasPrefix(row.RetiredHostRunner, "lucifer-") || row.TargetPool != "fc-compose-graviton-spot" {
@@ -740,11 +740,11 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	kvm.ReadyTimeout = 2 * time.Second
 	kvm.PollInterval = 10 * time.Millisecond
 
-	rep, err := RunCISmokeE2E(context.Background(), kvm, 1, 55001, "LEGEND-Rail/legend", golden, work)
+	rep, err := RunCISmokeE2E(context.Background(), kvm, 1, 55001, "Imagine-27/fc-cloud", golden, work)
 	if err != nil {
 		t.Fatalf("RunCISmokeE2E: %v", err)
 	}
-	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 14 {
+	if !rep.TornDown || rep.MicroVMCount != 6 || !rep.Proof.AllSiblingsHealthy || rep.FleetRepos != 7 {
 		t.Fatalf("unexpected smoke report: %+v", rep)
 	}
 	if got := LabelsForRepo("jgrant27/chi-reclaim"); len(got) == 0 || got[len(got)-1] != "chi-reclaim-ci" {
@@ -818,7 +818,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	_ = stopDaemon()
 
 	// Missing golden rootfs must fail cleanly in BootSlot
-	if _, err := RunCISmokeE2E(context.Background(), kvm, 1, 55002, "LEGEND-Rail/legend", filepath.Join(tmp, "missing-golden"), work); err == nil {
+	if _, err := RunCISmokeE2E(context.Background(), kvm, 1, 55002, "Imagine-27/fc-cloud", filepath.Join(tmp, "missing-golden"), work); err == nil {
 		t.Fatal("expected missing golden rootfs to fail")
 	}
 	// Invalid slot & readiness timeout paths
@@ -830,7 +830,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	timeoutKVM.Prober = alwaysFailingProber{}
 	timeoutKVM.ReadyTimeout = 15 * time.Millisecond
 	timeoutKVM.PollInterval = 5 * time.Millisecond
-	if _, err := RunCISmokeE2E(context.Background(), timeoutKVM, 1, 55003, "jgrant27/fc-compose", golden, work); err == nil {
+	if _, err := RunCISmokeE2E(context.Background(), timeoutKVM, 1, 55003, "Imagine-27/fc-compose", golden, work); err == nil {
 		t.Fatal("expected unprobed microVM to hit ReadyTimeout and tear down")
 	}
 
@@ -840,10 +840,10 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	}
 	ghFleet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/actions/runs") && strings.Contains(r.URL.Path, "LEGEND-Rail/legend"):
+		case strings.HasSuffix(r.URL.Path, "/actions/runs") && strings.Contains(r.URL.Path, "Imagine-27/fc-cloud"):
 			_, _ = w.Write([]byte(`{"workflow_runs":[{"id":901}]}`))
 		case strings.HasSuffix(r.URL.Path, "/actions/runs/901/jobs"):
-			_, _ = w.Write([]byte(`{"jobs":[{"id":7701,"name":"prove","status":"queued","labels":["self-hosted","legend-ci"]},{"id":7702,"name":"ios","status":"queued","labels":["self-hosted","macOS","legend-ci"]}]}`))
+			_, _ = w.Write([]byte(`{"jobs":[{"id":7701,"name":"prove","status":"queued","labels":["self-hosted","fc-cloud-ci"]},{"id":7702,"name":"ios","status":"queued","labels":["self-hosted","macOS","fc-cloud-ci"]}]}`))
 		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
 			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/actions/runners/generate-jitconfig"):
@@ -868,8 +868,8 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if len(booted) != 1 || booted[0].Repo != "LEGEND-Rail/legend" || booted[0].JobID != 7701 {
-		t.Fatalf("expected exactly 1 Linux legend-ci job booted (macOS skipped), got %+v", booted)
+	if len(booted) != 1 || booted[0].Repo != "Imagine-27/fc-cloud" || booted[0].JobID != 7701 {
+		t.Fatalf("expected exactly 1 Linux fc-cloud-ci job booted (macOS skipped), got %+v", booted)
 	}
 	// Second PollOnce must skip already-dispatched job 7701
 	booted2, err := poller.PollOnce(context.Background())
@@ -909,7 +909,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if kperr != nil || kvm.OnSlotExited == nil {
 		t.Fatalf("expected KVM poller to wire OnSlotExited: err=%v", kperr)
 	}
-	_, _ = kvmPoller.Allocator.Acquire(8801, "LEGEND-Rail/tekel", time.Now())
+	_, _ = kvmPoller.Allocator.Acquire(8801, "jgrant27/fst", time.Now())
 	kvm.OnSlotExited(CISlotPlan{Slot: 1, JobID: 8801})
 	doneLog := filepath.Join(tmp, "runner-done.log")
 	_ = os.WriteFile(doneLog, []byte("FC_RUNNER_EXEC_DONE slot=1 job=8801\n"), 0o644)
@@ -933,11 +933,11 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 		t.Fatalf("NewSlotAllocator(1): %v", serr)
 	}
 	shardedAlloc.SetMinSlot(4)
-	gotSlot, aerr := shardedAlloc.Acquire(9401, "LEGEND-Rail/gitproof-action", time.Now())
+	gotSlot, aerr := shardedAlloc.Acquire(9401, "jgrant27/sgyal-os", time.Now())
 	if aerr != nil || gotSlot != 4 {
 		t.Fatalf("expected SetMinSlot(4) on maxSlots=1 to allocate slot 4 (never clobbering slot 1), got slot=%d err=%v", gotSlot, aerr)
 	}
-	if _, busyErr := shardedAlloc.Acquire(9402, "LEGEND-Rail/tekel", time.Now()); busyErr == nil {
+	if _, busyErr := shardedAlloc.Acquire(9402, "jgrant27/fst", time.Now()); busyErr == nil {
 		t.Fatal("expected single-slot shard [4..4] to reject second concurrent lease")
 	}
 
@@ -946,12 +946,12 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if len(singleSpecs) != 1 || singleSpecs[0].ID != ServiceIDGHRunner {
 		t.Fatalf("expected 1-node gh-runner topology, got %+v", singleSpecs)
 	}
-	if len(TopologyForRepo("LEGEND-Rail/gitproof")) != 1 || len(TopologyForRepo("LEGEND-Rail/enigma")) != 6 {
-		t.Fatalf("unexpected TopologyForRepo sizes: gitproof=%d enigma=%d", len(TopologyForRepo("LEGEND-Rail/gitproof")), len(TopologyForRepo("LEGEND-Rail/enigma")))
+	if len(TopologyForRepo("jgrant27/sgyal-os")) != 1 || len(TopologyForRepo("Imagine-27/fc-cloud")) != 6 {
+		t.Fatalf("unexpected TopologyForRepo sizes: sgyal-os=%d fc-cloud=%d", len(TopologyForRepo("jgrant27/sgyal-os")), len(TopologyForRepo("Imagine-27/fc-cloud")))
 	}
 
 	// Verify RunCIExec (in-cloud /dev/kvm Firecracker microVM command streaming over virtio-vsock 10443)
-	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56001, "LEGEND-Rail/gitproof-verify", golden, work, "", "   ", nil); err == nil || code != 2 {
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56001, "jgrant27/sgyal-os", golden, work, "", "   ", nil); err == nil || code != 2 {
 		t.Fatalf("expected empty execCmd to return code=2 error, got code=%d err=%v", code, err)
 	}
 	wsDir := filepath.Join(tmp, "ws")
@@ -960,7 +960,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	var execOut bytes.Buffer
 	kvm.ScratchSizeMiB = 1
 	kvm.ExportDir = filepath.Join(tmp, "exported")
-	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "LEGEND-Rail/gitproof-verify", golden, work, wsDir, "go test ./...", &execOut)
+	execRep, execCode, execErr := RunCIExec(context.Background(), kvm, 1, 56002, "jgrant27/sgyal-os", golden, work, wsDir, "go test ./...", &execOut)
 	kvm.ExportDir = ""
 	if execErr != nil || execCode != 0 || !execRep.TornDown || execRep.MicroVMCount != 1 {
 		t.Fatalf("RunCIExec failed: code=%d err=%v rep=%+v", execCode, execErr, execRep)
@@ -970,14 +970,14 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	}
 	cctx, ccancel := context.WithCancel(context.Background())
 	ccancel()
-	if _, code, err := RunCIExec(cctx, kvm, 99, 56003, "LEGEND-Rail/gitproof-verify", golden, work, "", "echo hi", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(cctx, kvm, 99, 56003, "jgrant27/sgyal-os", golden, work, "", "echo hi", nil); err == nil || code == 0 {
 		t.Fatal("expected invalid slot 99 in RunCIExec to fail")
 	}
-	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56004, "LEGEND-Rail/gitproof-verify", filepath.Join(tmp, "missing-golden"), work, "", "echo hi", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(context.Background(), kvm, 1, 56004, "jgrant27/sgyal-os", filepath.Join(tmp, "missing-golden"), work, "", "echo hi", nil); err == nil || code == 0 {
 		t.Fatal("expected missing golden dir in RunCIExec to fail")
 	}
 	kvm.ScratchSizeMiB = 0
-	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "LEGEND-Rail/gitproof-verify", golden, work, "", "echo never", nil); err == nil || code == 0 {
+	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "jgrant27/sgyal-os", golden, work, "", "echo never", nil); err == nil || code == 0 {
 		t.Fatal("expected cancelled context in RunCIExec to fail")
 	}
 }

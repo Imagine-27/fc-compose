@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jgrant27/fc-compose/pkg/fccompose"
+	"github.com/Imagine-27/fc-compose/pkg/fccompose"
 )
 
 type memVsockConn struct {
@@ -29,7 +29,7 @@ func TestParseKernelCmdlineAndVsockHandler(t *testing.T) {
 	payload := fccompose.JITRunnerPayload{
 		Slot:             3,
 		JobID:            9901,
-		Repo:             "jgrant27/fc-compose",
+		Repo:             "Imagine-27/fc-compose",
 		RunnerName:       "fc-graviton-s03-job-9901",
 		Labels:           []string{"self-hosted", "fc-compose-ci"},
 		EncodedJITConfig: "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN",

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jgrant27/fc-compose/pkg/fccompose"
+	"github.com/Imagine-27/fc-compose/pkg/fccompose"
 )
 
 var siblingProbeTimeout = 2 * time.Second
@@ -162,7 +162,7 @@ func startRealOrStubPostgres(cfg guestConfig) {
 			_ = os.WriteFile(hbaPath, []byte("local all all trust\nhost all all 0.0.0.0/0 trust\nhost all all ::/0 trust\n"), 0o600)
 			startCmd := fmt.Sprintf("%s/pg_ctl -D %s -l /scratch/postgres.log -w start", pgBin, pgData)
 			if err := exec.Command("su", "-s", "/bin/sh", "postgres", "-c", startCmd).Run(); err == nil {
-				setupSQL := fmt.Sprintf("%s/psql -h 127.0.0.1 -p %d -U postgres -c \"CREATE ROLE enigma WITH SUPERUSER LOGIN PASSWORD 'enigma';\" && %s/createdb -h 127.0.0.1 -p %d -U postgres -O enigma enigma && %s/createdb -h 127.0.0.1 -p %d -U postgres -O enigma enigma_test && %s/createdb -h 127.0.0.1 -p %d -U postgres app",
+				setupSQL := fmt.Sprintf("%s/psql -h 127.0.0.1 -p %d -U postgres -c \"CREATE ROLE fcapp WITH SUPERUSER LOGIN PASSWORD 'fcapp';\" && %s/createdb -h 127.0.0.1 -p %d -U postgres -O fcapp fcapp && %s/createdb -h 127.0.0.1 -p %d -U postgres -O fcapp fcapp_test && %s/createdb -h 127.0.0.1 -p %d -U postgres app",
 					pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port, pgBin, cfg.Port)
 				_ = exec.Command("su", "-s", "/bin/sh", "postgres", "-c", setupSQL).Run()
 				fmt.Printf("FC_SERVICE_READY service=postgres engine=postgresql addr=0.0.0.0:%d\n", cfg.Port)
@@ -329,7 +329,7 @@ func guestIsolatedEnv(slot int64) []string {
 		fmt.Sprintf("FC_SLOT=%d", slot),
 		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", slot),
 		"FC_POSTGRES_PORT=55432",
-		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/enigma_test?sslmode=disable", slot),
+		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/fcapp_test?sslmode=disable", slot),
 		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 }
@@ -433,7 +433,7 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerP
 		fmt.Sprintf("FC_SLOT=%d", cfg.Slot),
 		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", cfg.Slot),
 		"FC_POSTGRES_PORT=55432",
-		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/enigma_test?sslmode=disable", cfg.Slot),
+		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/fcapp_test?sslmode=disable", cfg.Slot),
 		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
