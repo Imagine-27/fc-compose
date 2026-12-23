@@ -946,8 +946,17 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	if len(singleSpecs) != 1 || singleSpecs[0].ID != ServiceIDGHRunner {
 		t.Fatalf("expected 1-node gh-runner topology, got %+v", singleSpecs)
 	}
-	if len(TopologyForRepo("Imagine-27/kernel")) != 1 || len(TopologyForRepo("Imagine-27/fc-cloud")) != 6 {
-		t.Fatalf("unexpected TopologyForRepo sizes: sgyal-os=%d fc-cloud=%d", len(TopologyForRepo("Imagine-27/kernel")), len(TopologyForRepo("Imagine-27/fc-cloud")))
+	if len(TopologyForRepo("Imagine-27/kernel")) != 1 || len(TopologyForRepo("Imagine-27/fc-cloud")) != 1 || len(TopologyForRepo("Imagine-27/ledger")) != 6 {
+		t.Fatalf("unexpected TopologyForRepo sizes: kernel=%d fc-cloud=%d ledger=%d", len(TopologyForRepo("Imagine-27/kernel")), len(TopologyForRepo("Imagine-27/fc-cloud")), len(TopologyForRepo("Imagine-27/ledger")))
+	}
+	runnerOnlyGolden := filepath.Join(tmp, "runner-only-golden")
+	_ = os.MkdirAll(runnerOnlyGolden, 0o755)
+	_ = os.WriteFile(filepath.Join(runnerOnlyGolden, "gh-runner.ext4"), []byte("ext4"), 0o644)
+	if got := resolveExecTopology("Imagine-27/ledger", runnerOnlyGolden); len(got) != 1 {
+		t.Fatalf("expected resolveExecTopology fallback to 1-VM runner when sibling images absent, got %d", len(got))
+	}
+	if got := resolveExecTopology("Imagine-27/ledger", golden); len(got) != 6 {
+		t.Fatalf("expected resolveExecTopology to keep 6-VM topology when all sibling images exist, got %d", len(got))
 	}
 
 	// Verify RunCIExec (in-cloud /dev/kvm Firecracker microVM command streaming over virtio-vsock 10443)

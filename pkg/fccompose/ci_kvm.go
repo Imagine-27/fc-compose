@@ -484,7 +484,7 @@ func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jo
 		return CISmokeReport{}, 2, errors.New("fccompose: execCmd is required for RunCIExec")
 	}
 	labels := LabelsForRepo(repo)
-	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, TopologyForRepo(repo))
+	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, resolveExecTopology(repo, goldenDir))
 	if err != nil {
 		return CISmokeReport{}, 1, err
 	}
@@ -601,11 +601,31 @@ func DefaultCodeRepoFleet() []RepoLabelMapping {
 // TopologyForRepo selects SingleVMRunnerTopology for pure unit/compiler repos and full CITopology for multi-service DB/chain repos.
 func TopologyForRepo(repo string) []ServiceSpec {
 	switch strings.ToLower(strings.TrimSpace(repo)) {
-	case "imagine-27/fc-compose", "imagine-27/fc-cloud", "imagine-27/ledger":
+	case "imagine-27/ledger":
 		return CITopology()
 	default:
 		return SingleVMRunnerTopology()
 	}
+}
+
+// resolveExecTopology degrades gracefully to SingleVMRunnerTopology when goldenDir only staged gh-runner.ext4.
+func resolveExecTopology(repo, goldenDir string) []ServiceSpec {
+	topo := TopologyForRepo(repo)
+	if len(topo) <= 1 {
+		return topo
+	}
+	if _, err := os.Stat(filepath.Join(goldenDir, "gh-runner.ext4")); err != nil {
+		return topo
+	}
+	for _, s := range topo {
+		if s.ID == ServiceIDGHRunner {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(goldenDir, s.Name+".ext4")); err != nil {
+			return SingleVMRunnerTopology()
+		}
+	}
+	return topo
 }
 
 // LabelsForRepo returns the exact JIT runner label set for any configured code repo (or defaults if unlisted).
