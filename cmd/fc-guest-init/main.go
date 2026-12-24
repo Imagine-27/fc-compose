@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Imagine-27/fc-compose/pkg/fccompose"
+	"github.com/Imagine-27/fc-compose/pkg/guestwire"
 )
 
 var siblingProbeTimeout = 2 * time.Second
@@ -389,7 +389,7 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 		_ = rwc.Close()
 		return
 	}
-	var payload fccompose.JITRunnerPayload
+	var payload guestwire.JITRunnerPayload
 	if err := json.Unmarshal(line, &payload); err != nil {
 		_ = rwc.Close()
 		return
@@ -404,7 +404,7 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	} else {
 		siblings, allOK = probeSiblings(cfg.Slot)
 	}
-	proof := fccompose.GuestJITExecutionProof{
+	proof := guestwire.GuestJITExecutionProof{
 		Slot:               cfg.Slot,
 		JobID:              payload.JobID,
 		Repo:               payload.Repo,
@@ -475,7 +475,7 @@ func prepareScratchCaches() {
 	}
 }
 
-func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload) {
+func executeEphemeralCommand(cfg guestConfig, payload guestwire.JITRunnerPayload) {
 	prepareScratchCaches()
 	workDir := "/scratch/workspace"
 	if _, err := os.Stat(workDir); err != nil {
@@ -511,7 +511,7 @@ func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload
 	poweroffGuest()
 }
 
-func executeEphemeralActionsRunner(cfg guestConfig, payload fccompose.JITRunnerPayload) {
+func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerPayload) {
 	jitRoot := "/run/jit-runner"
 	_ = mountTmpfs(jitRoot, "512m")
 	mergedDir := filepath.Join(jitRoot, "runner")

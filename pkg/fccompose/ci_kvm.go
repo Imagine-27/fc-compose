@@ -17,23 +17,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Imagine-27/fc-compose/pkg/guestwire"
 )
 
 // GuestJITExecutionProof is returned in RAM over virtio-vsock port 10443 by the ephemeral gh-runner microVM (#2, #3).
-type GuestJITExecutionProof struct {
-	Slot               int64    `json:"slot"`
-	JobID              int64    `json:"job_id"`
-	Repo               string   `json:"repo"`
-	RunnerName         string   `json:"runner_name"`
-	Labels             []string `json:"labels"`
-	GuestIP            string   `json:"guest_ip"`
-	GuestCID           int64    `json:"guest_cid"`
-	VsockPort          uint32   `json:"vsock_port"`
-	Ephemeral          bool     `json:"ephemeral"`
-	TokenOnDisk        bool     `json:"token_on_disk"`
-	SiblingsVerified   []string `json:"siblings_verified"`
-	AllSiblingsHealthy bool     `json:"all_siblings_healthy"`
-}
+type GuestJITExecutionProof = guestwire.GuestJITExecutionProof
 
 // HostCommandRunner abstracts host network/VMM commands (ip, iptables, firecracker) for deterministic testing.
 type HostCommandRunner interface {
