@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,15 @@ type KVMFirecrackerSlotBackend struct {
 	ExportDir      string
 	// CacheDrivePath is attached read-write to the runner as a third drive (guest: /run/cache).
 	CacheDrivePath string
+	// RunnerDrivePath is an ext4 image of GitHub's Actions runner, attached read-only for
+	// RunCIActionsJob (guest: /run/actions-runner).
+	RunnerDrivePath string
+	// JobWait, when set, stops an Actions runner that GitHub has given no job for this long.
+	JobWait time.Duration
+	// MaxConsoleBytes stops a job whose console output would fill the host's disk (0 = 256 MiB).
+	MaxConsoleBytes int64
+	// DenyTCPPorts are destination ports no guest of the slot may open a connection to.
+	DenyTCPPorts []int
 	// Jail, when enabled, runs every VMM of the slot under Firecracker's jailer.
 	Jail         SlotJail
 	Runner       HostCommandRunner
@@ -178,8 +188,24 @@ func InjectAndVerifyJIT(ctx context.Context, vsockUDSPath string, guestPort uint
 	return proof, nil
 }
 
-// BootSlot sets up fcbr<slot>, boots all microVMs layer-by-layer, and injects --jitconfig over virtio-vsock.
+// BootSlot sets up fcbr<slot>, boots all microVMs layer-by-layer, and injects --jitconfig over
+// virtio-vsock. A slot running a real Actions job is torn down in the background when it ends.
 func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPlan, payload JITRunnerPayload) error {
+	if err := b.bootSlot(ctx, plan, payload); err != nil {
+		return err
+	}
+	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
+		for _, n := range plan.Nodes {
+			if n.IsRunner {
+				go b.watchEphemeralRunnerExit(plan, nodeLogPath(n))
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (b *KVMFirecrackerSlotBackend) bootSlot(ctx context.Context, plan CISlotPlan, payload JITRunnerPayload) error {
 	if !SlotValid(plan.Slot) {
 		return fmt.Errorf("fccompose: invalid slot %d", plan.Slot)
 	}
@@ -228,7 +254,7 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	if err := b.Runner.Run(ctx, "ip", "link", "set", plan.BridgeName, "up"); err != nil {
 		return err
 	}
-	for _, r := range slotFirewall(plan, b.Jail) {
+	for _, r := range slotFirewall(plan, b.Jail, b.DenyTCPPorts...) {
 		if err := b.Runner.Run(ctx, r.bin, r.args(r.op)...); err != nil && r.blocks() {
 			_ = b.TeardownSlot(context.Background(), plan)
 			return fmt.Errorf("fccompose: slot %d isolation rule not installed: %w", plan.Slot, err)
@@ -316,11 +342,6 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	b.mu.Lock()
 	b.lastProofs[plan.Slot] = proof
 	b.mu.Unlock()
-
-	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
-		runnerLog := filepath.Join(filepath.Dir(runnerNode.VMConfigPath), fmt.Sprintf("%s.log", runnerNode.Name))
-		go b.watchEphemeralRunnerExit(plan, runnerLog)
-	}
 	return nil
 }
 
@@ -479,7 +500,7 @@ func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlo
 	}
 	_ = b.Runner.Run(ctx, "ip", "link", "del", plan.BridgeName)
 	// Blocking rules go last, after the bridge they guard is gone.
-	rules := slotFirewall(plan, b.Jail)
+	rules := slotFirewall(plan, b.Jail, b.DenyTCPPorts...)
 	for i := len(rules) - 1; i >= 0; i-- {
 		_ = b.Runner.Run(ctx, rules[i].bin, rules[i].args("-D")...)
 	}
@@ -604,6 +625,21 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 	if strings.TrimSpace(execCmd) == "" {
 		return CISmokeReport{}, 2, errors.New("fccompose: execCmd is required for RunCIExec")
 	}
+	return runSlotJob(ctx, backend, slot, jobID, repo, goldenDir, workDir, workspaceDir, execCmd, "", specs, out)
+}
+
+// RunCIActionsJob boots the slot and runs one GitHub Actions job in it: GitHub's own runner,
+// from the read-only drive backend.RunnerDrivePath, registered with the single-use jitConfig.
+// The config travels over vsock after the jail check and is never written to the host's disk.
+// The returned code is the job's: 0 passed, 130 canceled, anything else failed.
+func RunCIActionsJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, jitConfig string, specs []ServiceSpec, out io.Writer) (CISmokeReport, int, error) {
+	if strings.TrimSpace(jitConfig) == "" || strings.TrimSpace(backend.RunnerDrivePath) == "" {
+		return CISmokeReport{}, 2, errors.New("fccompose: an Actions job needs a JIT config and a runner drive")
+	}
+	return runSlotJob(ctx, backend, slot, jobID, repo, goldenDir, workDir, "", "", strings.TrimSpace(jitConfig), specs, out)
+}
+
+func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, workspaceDir, execCmd, jitConfig string, specs []ServiceSpec, out io.Writer) (CISmokeReport, int, error) {
 	labels := LabelsForRepo(repo)
 	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, specs)
 	if err != nil {
@@ -613,6 +649,7 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 	for i, n := range plan.Nodes {
 		if n.IsRunner {
 			plan.Nodes[i].CacheDrivePath = strings.TrimSpace(backend.CacheDrivePath)
+			plan.Nodes[i].RunnerDrivePath = strings.TrimSpace(backend.RunnerDrivePath)
 			runnerNode = plan.Nodes[i]
 			break
 		}
@@ -656,7 +693,11 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 		ExecCommand:      execCmd,
 		Ephemeral:        true,
 	}
-	if err := backend.BootSlot(ctx, plan, payload); err != nil {
+	if jitConfig != "" {
+		payload.EncodedJITConfig = jitConfig
+	}
+	// This function waits for the job and tears the slot down itself.
+	if err := backend.bootSlot(ctx, plan, payload); err != nil {
 		return CISmokeReport{}, 1, err
 	}
 	bootDur := time.Since(t0).Round(time.Millisecond)
@@ -675,39 +716,36 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 		}
 	}
 
-	runnerLog := nodeLogPath(runnerNode)
-	var offset int
-	exitCode := -1
+	stop := func(code int, err error) (CISmokeReport, int, error) {
+		_ = backend.TeardownSlot(context.Background(), plan)
+		return CISmokeReport{}, code, err
+	}
 	poll := backend.PollInterval
 	if poll <= 0 {
 		poll = 100 * time.Millisecond
 	}
+	maxConsole := backend.MaxConsoleBytes
+	if maxConsole <= 0 {
+		maxConsole = 256 << 20
+	}
+	con := consoleReader{path: nodeLogPath(runnerNode), out: out}
+	defer con.close()
+	exitCode := -1
 	for exitCode < 0 {
-		select {
-		case <-ctx.Done():
-			_ = backend.TeardownSlot(context.Background(), plan)
-			return CISmokeReport{}, 124, ctx.Err()
+		// The state is read before the console, so nothing written before the end is missed.
+		ctxErr := ctx.Err()
+		exitCode = con.read()
+		switch {
+		case exitCode >= 0:
+		case ctxErr != nil:
+			return stop(124, ctxErr)
+		case con.size > maxConsole:
+			return stop(124, fmt.Errorf("fccompose: the job wrote more than %d bytes to its console", maxConsole))
+		case jitConfig != "" && backend.JobWait > 0 && !con.jobStarted && time.Since(t0) > backend.JobWait:
+			return stop(124, fmt.Errorf("fccompose: GitHub gave the runner no job within %s", backend.JobWait))
 		default:
+			time.Sleep(poll)
 		}
-		raw, _ := os.ReadFile(runnerLog)
-		if len(raw) > offset {
-			chunk := raw[offset:]
-			offset = len(raw)
-			if out != nil {
-				_, _ = out.Write(chunk)
-			}
-		}
-		if idx := strings.Index(string(raw), "FC_EXEC_EXIT code="); idx >= 0 {
-			tail := string(raw)[idx+len("FC_EXEC_EXIT code="):]
-			if nl := strings.IndexAny(tail, "\r\n"); nl >= 0 {
-				var parsed int
-				if _, serr := fmt.Sscanf(strings.TrimSpace(tail[:nl]), "%d", &parsed); serr == nil {
-					exitCode = parsed
-					break
-				}
-			}
-		}
-		time.Sleep(poll)
 	}
 	// The guest's exit code stands either way; what teardown left behind is reported, not hidden.
 	downErr := backend.TeardownSlot(context.Background(), plan)
@@ -725,6 +763,62 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 		TornDown:     downErr == nil,
 		SiblingReady: readyMS,
 	}, exitCode, nil
+}
+
+// consoleReader follows the runner microVM's console log and picks out how the job ended.
+type consoleReader struct {
+	path       string
+	out        io.Writer
+	f          *os.File
+	size       int64
+	line       []byte // the unfinished last line
+	jobStarted bool   // GitHub's runner said it was given a job
+}
+
+func (c *consoleReader) close() {
+	if c.f != nil {
+		_ = c.f.Close()
+	}
+}
+
+// read copies what is new to out and returns the job's exit code, or -1 while there is none.
+func (c *consoleReader) read() int {
+	if c.f == nil {
+		f, err := os.Open(c.path)
+		if err != nil {
+			return -1
+		}
+		c.f = f
+	}
+	// One bounded chunk per call: the caller checks its limits between chunks.
+	chunk, _ := io.ReadAll(io.LimitReader(c.f, 4<<20))
+	c.size += int64(len(chunk))
+	if c.out != nil {
+		_, _ = c.out.Write(chunk)
+	}
+	code := -1
+	c.line = append(c.line, chunk...)
+	for code < 0 {
+		nl := bytes.IndexAny(c.line, "\r\n")
+		if nl < 0 {
+			break
+		}
+		line := string(c.line[:nl])
+		c.line = c.line[nl+1:]
+		if _, tail, ok := strings.Cut(line, "FC_EXEC_EXIT code="); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(tail)); err == nil && n >= 0 {
+				code = n
+			}
+		} else if strings.Contains(line, "Firecracker exiting") {
+			code = 125 // gone without a result: a guest crash or a power-off by the job
+		} else if strings.Contains(line, "Running job: ") {
+			c.jobStarted = true
+		}
+	}
+	if len(c.line) > 1<<16 {
+		c.line = append([]byte(nil), c.line[len(c.line)-1024:]...) // nothing looked for is this long
+	}
+	return code
 }
 
 // DefaultCodeRepoFleet returns all Linux/Firecracker-compatible code repositories from DefaultRepoLabelCutover (#6).

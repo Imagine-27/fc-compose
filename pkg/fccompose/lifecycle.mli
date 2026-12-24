@@ -1,10 +1,10 @@
 (** Pure Tier-1 Firecracker microVM lifecycle, kernel header, zero-cloud, and
     scale-to-zero AWS Graviton Spot CI runner safety invariants. *)
 
-(** Validate microVM resource bounds (vCPU 1..8, RAM 128..4096 MiB, vsock guest CID >= 3). *)
+(** Validate microVM resource bounds (vCPU 1..16, RAM 128..16384 MiB, vsock guest CID >= 3). *)
 val vm_config_valid : int -> int -> int -> bool
 (*@ ok = vm_config_valid vcpu mem_mib guest_cid
-    ensures ok <-> (vcpu >= 1 && vcpu <= 8 && mem_mib >= 128 && mem_mib <= 4096 && guest_cid >= 3) *)
+    ensures ok <-> (vcpu >= 1 && vcpu <= 16 && mem_mib >= 128 && mem_mib <= 16384 && guest_cid >= 3) *)
 
 (** Validate Firecracker kernel image header:
     arch_code 0 = arm64 requires ARM\x64 magic; arch_code 1 = amd64 requires Xen PVH note. *)

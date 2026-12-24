@@ -75,6 +75,9 @@ type CISlotNode struct {
 	// CacheDrivePath, on the runner only, is a host block device or file attached read-write as
 	// a third drive; the guest mounts it at /run/cache and sets FC_CACHE_DIR for the job.
 	CacheDrivePath string `json:"cache_drive_path,omitempty"`
+	// RunnerDrivePath, on the runner only, is an ext4 image of GitHub's Actions runner attached
+	// read-only as the last drive; the guest mounts it at /run/actions-runner.
+	RunnerDrivePath string `json:"runner_drive_path,omitempty"`
 }
 
 // nodeLogPath is where the VMM's console output for a node is written.
@@ -380,6 +383,11 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 		}
 		if n.IsRunner && n.CacheDrivePath != "" {
 			cfg.Drives = append(cfg.Drives, FirecrackerDrive{DriveID: "cache", PathOnHost: n.CacheDrivePath, IsRootDevice: false, IsReadOnly: false})
+		}
+		if n.IsRunner && n.RunnerDrivePath != "" {
+			// Drives appear in the guest in this order: vda, vdb, vdc and so on.
+			cfg.BootSource.BootArgs += fmt.Sprintf(" fc.runner=vd%c", 'a'+len(cfg.Drives))
+			cfg.Drives = append(cfg.Drives, FirecrackerDrive{DriveID: "runner", PathOnHost: n.RunnerDrivePath, IsRootDevice: false, IsReadOnly: true})
 		}
 		cfg.NetworkInterfaces = []FirecrackerNIC{
 			{IfaceID: "eth0", GuestMAC: n.GuestMAC, HostDevName: n.TAPDevice},

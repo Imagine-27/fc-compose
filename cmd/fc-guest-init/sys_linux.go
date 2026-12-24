@@ -49,7 +49,15 @@ func setupGuestOS() error {
 	}
 	// A third drive is the tenant's dependency cache. It is mounted under /run because the root
 	// filesystem is read-only; an unformatted volume is formatted on first use.
-	if _, err := os.Stat("/dev/vdc"); err == nil {
+	cmdline, _ := os.ReadFile("/proc/cmdline")
+	runnerDev := runnerDevice(string(cmdline))
+	if runnerDev != "" {
+		_ = os.MkdirAll(runnerMountDir, 0o755)
+		if merr := syscall.Mount(runnerDev, runnerMountDir, "ext4", syscall.MS_RDONLY, ""); merr != nil {
+			fmt.Fprintf(os.Stderr, "FC_RUNNER_DRIVE_ERROR dev=%s: %v\n", runnerDev, merr)
+		}
+	}
+	if _, err := os.Stat("/dev/vdc"); err == nil && runnerDev != "/dev/vdc" {
 		_ = os.MkdirAll("/run/cache", 0o755)
 		if merr := syscall.Mount("/dev/vdc", "/run/cache", "ext4", 0, ""); merr != nil {
 			_ = exec.Command("mkfs.ext4", "-F", "-q", "/dev/vdc").Run()

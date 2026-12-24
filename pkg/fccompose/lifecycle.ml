@@ -2,7 +2,7 @@
     scale-to-zero AWS Graviton Spot CI runner safety invariants. *)
 
 let vm_config_valid (vcpu : int) (mem_mib : int) (guest_cid : int) : bool =
-  vcpu >= 1 && vcpu <= 8 && mem_mib >= 128 && mem_mib <= 4096 && guest_cid >= 3
+  vcpu >= 1 && vcpu <= 16 && mem_mib >= 128 && mem_mib <= 16384 && guest_cid >= 3
 
 let kernel_header_valid (arch_code : int) (has_arm64_magic : bool) (has_xen_pvh : bool) : bool =
   (arch_code = 0 && has_arm64_magic) || (arch_code = 1 && has_xen_pvh)

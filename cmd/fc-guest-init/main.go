@@ -89,6 +89,50 @@ func cacheEnv(dir string) []string {
 	return []string{"FC_CACHE_DIR=" + dir}
 }
 
+// runnerMountDir is where the guest mounts the drive holding GitHub's Actions runner.
+const runnerMountDir = "/run/actions-runner"
+
+// runnerDevice returns the device named by the fc.runner kernel argument, or "" when the slot
+// has no runner drive. Only a whole virtio disk name is accepted.
+func runnerDevice(cmdline string) string {
+	for _, tok := range strings.Fields(cmdline) {
+		if v, ok := strings.CutPrefix(tok, "fc.runner="); ok && len(v) == 3 && strings.HasPrefix(v, "vd") && v[2] >= 'c' && v[2] <= 'z' {
+			return "/dev/" + v
+		}
+	}
+	return ""
+}
+
+// actionsRunnerDir is the runner to start: the mounted drive's when there is one, otherwise the
+// image's own. "" means this guest has neither.
+func actionsRunnerDir(dirs ...string) string {
+	for _, d := range dirs {
+		if _, err := os.Stat(filepath.Join(d, "bin", "Runner.Listener")); err == nil {
+			return d
+		}
+	}
+	return ""
+}
+
+// jobExitCode turns the runner's exit code into the job's. Asked to report the job's result, the
+// runner exits with 100 plus it: 0 succeeded, 1 succeeded with issues, 2 failed, 3 canceled,
+// 4 skipped, 5 abandoned (actions/runner TaskResultUtil). Any other code, 0 included, means the
+// runner ended without running the job, which is never a pass.
+func jobExitCode(runnerCode int) int {
+	switch runnerCode {
+	case 100, 101, 104:
+		return 0
+	case 103:
+		return 130
+	case 0:
+		return 1
+	}
+	if runnerCode > 100 && runnerCode <= 105 {
+		return 1
+	}
+	return runnerCode
+}
+
 // guestUptimeMillis parses the first field of /proc/uptime (seconds since the kernel started).
 func guestUptimeMillis(procUptime string) int64 {
 	fields := strings.Fields(procUptime)
@@ -429,8 +473,10 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 		return
 	}
 	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
-		if _, err := os.Stat("/opt/actions-runner/bin/Runner.Listener"); err == nil {
-			go executeEphemeralActionsRunner(cfg, payload)
+		if dir := actionsRunnerDir(runnerMountDir, "/opt/actions-runner"); dir != "" {
+			go executeEphemeralActionsRunner(cfg, payload, dir)
+		} else {
+			fmt.Printf("FC_RUNNER_MISSING slot=%d job=%d\nFC_EXEC_EXIT code=127\n", cfg.Slot, payload.JobID)
 		}
 	}
 }
@@ -511,58 +557,36 @@ func executeEphemeralCommand(cfg guestConfig, payload guestwire.JITRunnerPayload
 	poweroffGuest()
 }
 
-func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerPayload) {
+func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerPayload, runnerDir string) {
 	jitRoot := "/run/jit-runner"
 	_ = mountTmpfs(jitRoot, "512m")
 	mergedDir := filepath.Join(jitRoot, "runner")
-	if err := mountOverlay("/opt/actions-runner", filepath.Join(jitRoot, "upper"), filepath.Join(jitRoot, "ovlwork"), mergedDir); err != nil {
+	if err := mountOverlay(runnerDir, filepath.Join(jitRoot, "upper"), filepath.Join(jitRoot, "ovlwork"), mergedDir); err != nil {
 		fmt.Fprintf(os.Stderr, "overlay mount fallback to cp: %v\n", err)
 		_ = os.MkdirAll(mergedDir, 0o755)
-		_ = exec.Command("cp", "-a", "/opt/actions-runner/.", mergedDir+"/").Run()
+		_ = exec.Command("cp", "-a", runnerDir+"/.", mergedDir+"/").Run()
 	}
-	_ = os.MkdirAll("/scratch/work", 0o755)
-	_ = os.MkdirAll("/scratch/tmp", 0o1777)
-	_ = os.MkdirAll("/scratch/gocache", 0o755)
-	if _, err := os.Stat("/opt/fc-toolchain/gocache"); err == nil {
-		_ = mountOverlay("/opt/fc-toolchain/gocache", "/scratch/gocache-upper", "/scratch/gocache-work", "/scratch/gocache")
-	}
-	_ = os.MkdirAll("/scratch/go/pkg/mod", 0o755)
-	if _, err := os.Stat("/opt/fc-toolchain/gomodcache"); err == nil {
-		_ = mountOverlay("/opt/fc-toolchain/gomodcache", "/scratch/gomod-upper", "/scratch/gomod-work", "/scratch/go/pkg/mod")
-	}
-	_ = os.MkdirAll("/scratch/go/bin", 0o755)
-	_ = os.MkdirAll("/scratch/home/.claude/tools", 0o755)
+	prepareScratchCaches()
 	_ = os.RemoveAll(filepath.Join(mergedDir, "_work"))
 	_ = os.Symlink("/scratch/work", filepath.Join(mergedDir, "_work"))
-	if _, err := os.Stat("/opt/fc-toolchain/bin/fst-index"); err == nil {
-		_ = os.Symlink("/opt/fc-toolchain/bin/fst-index", "/scratch/home/.claude/tools/fst-index")
-	}
 
 	cmd := exec.Command(filepath.Join(mergedDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
 	cmd.Dir = mergedDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = []string{
-		"RUNNER_ALLOW_RUNASROOT=1",
-		"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
-		"HOME=/scratch/home",
-		"USER=root",
-		"TMPDIR=/scratch/tmp",
-		"GOROOT=/usr/local/go",
-		"GOCACHE=/scratch/gocache",
-		"GOPATH=/scratch/go",
-		"GOMODCACHE=/scratch/go/pkg/mod",
-		"GOTOOLCHAIN=auto",
-		"DEBIAN_FRONTEND=noninteractive",
-		"AWS_EC2_METADATA_DISABLED=true",
-		fmt.Sprintf("FC_SLOT=%d", cfg.Slot),
-		fmt.Sprintf("FC_POSTGRES_HOST=172.16.%d.11", cfg.Slot),
-		"FC_POSTGRES_PORT=55432",
-		fmt.Sprintf("FC_POSTGRES_URL=postgres://postgres:postgres@172.16.%d.11:55432/fcapp_test?sslmode=disable", cfg.Slot),
-		"PATH=/opt/fc-toolchain/bin:/usr/local/go/bin:/scratch/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-	}
+	// The runner passes its environment on to every step of the job.
+	cmd.Env = append(guestIsolatedEnv(cfg.Slot), "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED=1")
+	cmd.Env = append(cmd.Env, namedSiblingEnv(cfg.Named)...)
+	cmd.Env = append(cmd.Env, cacheEnv(cacheMountDir)...)
 	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
 	err := cmd.Run()
+	code := 126 // the runner could not be started
+	if cmd.ProcessState != nil {
+		code = jobExitCode(cmd.ProcessState.ExitCode())
+	}
+	if code == 0 || code == 130 {
+		err = nil
+	}
 	if diagMatches, _ := filepath.Glob(filepath.Join(mergedDir, "_diag", "*.log")); len(diagMatches) > 0 && err != nil {
 		rawDiag, _ := os.ReadFile(diagMatches[len(diagMatches)-1])
 		if len(rawDiag) > 2000 {
@@ -570,6 +594,8 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerP
 		}
 		fmt.Printf("FC_RUNNER_DIAG:\n%s\n", string(rawDiag))
 	}
+	syncGuestDisks()
+	fmt.Printf("\nFC_EXEC_EXIT code=%d\n", code)
 	fmt.Printf("FC_RUNNER_EXEC_DONE slot=%d job=%d err=%v\n", cfg.Slot, payload.JobID, err)
 	poweroffGuest()
 }

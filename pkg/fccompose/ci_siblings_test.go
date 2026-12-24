@@ -3,6 +3,7 @@ package fccompose
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,150 @@ func TestNamedSiblingPlanConfigsAndExec(t *testing.T) {
 	}
 	if _, code, err := RunCIExecTopology(context.Background(), kvm, 4, 77003, "Imagine-27/fc-cloud", golden, work, "", " ", specs, nil); err == nil || code != 2 {
 		t.Fatalf("an empty command must be refused with code 2, got code=%d err=%v", code, err)
+	}
+}
+
+// jobGuest is the fake host runner plus a guest that ends an Actions job with result.
+type jobGuest struct {
+	fakeHostCmdRunner
+	t      *testing.T
+	result string
+}
+
+func (g *jobGuest) StartDaemon(ctx context.Context, logPath, name string, args ...string) (int, func() error, error) {
+	pid, stop, err := g.fakeHostCmdRunner.StartDaemon(ctx, logPath, name, args...)
+	if strings.Contains(logPath, "gh-runner.log") && g.result != "" {
+		f, ferr := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		if ferr != nil {
+			g.t.Fatal(ferr)
+		}
+		_, _ = f.WriteString(g.result)
+		_ = f.Close()
+	}
+	return pid, stop, err
+}
+
+func TestRunCIActionsJob(t *testing.T) {
+	// A vsock path must fit in sun_path, which a macOS test directory does not always leave room for.
+	tmp, err := os.MkdirTemp("/tmp", "fcj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	golden, work := filepath.Join(tmp, "g"), filepath.Join(tmp, "w")
+	_ = os.MkdirAll(golden, 0o755)
+	_ = os.WriteFile(filepath.Join(golden, "tc-go.ext4"), []byte("ext4"), 0o644)
+	specs, err := NamedSiblingTopology(nil, "tc-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "SINGLE-USE-JIT-CONFIG"
+	backend := func(result string) (*KVMFirecrackerSlotBackend, *jobGuest) {
+		b, err := NewKVMFirecrackerSlotBackend("firecracker", "/tmp/vmlinux", 16, 16384)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := &jobGuest{t: t, result: result}
+		b.Runner, b.Prober = g, alwaysHealthyProber{}
+		b.ReadyTimeout, b.PollInterval, b.ScratchSizeMiB = 2*time.Second, 5*time.Millisecond, 1
+		b.RunnerDrivePath = filepath.Join(golden, "actions-runner.ext4")
+		b.DenyTCPPorts = []int{25, 3333}
+		return b, g
+	}
+	for result, want := range map[string]int{
+		"\nFC_EXEC_EXIT code=0\n":                         0,
+		"\nFC_EXEC_EXIT code=1\n":                         1,
+		"\nFC_EXEC_EXIT code=130\n":                       130,
+		"Firecracker exiting successfully. exit_code=0\n": 125, // the guest vanished without a result
+	} {
+		b, g := backend(result)
+		var out bytes.Buffer
+		rep, code, err := RunCIActionsJob(context.Background(), b, 5, 9, "o/r", golden, work, token+"\n", specs, &out)
+		if err != nil || code != want || !rep.TornDown {
+			t.Fatalf("%q: code=%d err=%v rep=%+v", result, code, err, rep)
+		}
+		cmds := strings.Join(g.cmds, "\n")
+		if strings.Contains(cmds+out.String(), token) {
+			t.Fatal("the JIT config reached a host command line or the job's output")
+		}
+		if !strings.Contains(cmds, "-I FORWARD -i fcbr5 ! -o fcbr5 -p tcp -m multiport --dports 25,3333 -j DROP") {
+			t.Fatalf("denied ports are not blocked:\n%s", cmds)
+		}
+	}
+
+	// A job that never ends is stopped by its context, and the slot is torn down.
+	b, _ := backend("")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, code, err := RunCIActionsJob(ctx, b, 5, 10, "o/r", golden, work, token, specs, nil); code != 124 || err == nil {
+		t.Fatalf("timeout: code=%d err=%v", code, err)
+	}
+	// So is a runner that GitHub gives no job, but not one that is working on a job.
+	for result, want := range map[string]string{"Listening for Jobs\n": "no job within", "Running job: build\n": "deadline exceeded"} {
+		b, _ := backend(result)
+		b.JobWait = 100 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		_, code, err := RunCIActionsJob(ctx, b, 5, 12, "o/r", golden, work, token, specs, nil)
+		cancel()
+		if code != 124 || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q: code=%d err=%v", result, code, err)
+		}
+	}
+	// And one that floods its console, without a line break to end it.
+	b, _ = backend(strings.Repeat("x", 100<<10))
+	b.MaxConsoleBytes = 64 << 10
+	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 13, "o/r", golden, work, token, specs, nil); code != 124 || err == nil || !strings.Contains(err.Error(), "console") {
+		t.Fatalf("console flood: code=%d err=%v", code, err)
+	}
+	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 11,"o/r", golden, work, " ", specs, nil); code != 2 || err == nil {
+		t.Fatalf("no JIT config: code=%d err=%v", code, err)
+	}
+
+	// The runner drive is read-only and last, and the guest is told which device it is.
+	for cache, dev := range map[string]string{"": "vdc", "/dev/mapper/c": "vdd"} {
+		plan, err := BuildCISlotPlan(5, 12, 1, "o/r", nil, golden, work, specs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.Nodes[0].CacheDrivePath, plan.Nodes[0].RunnerDrivePath = cache, "/g/actions-runner.ext4"
+		if err := WriteSlotVMConfigs(plan, "/k", 1, 512); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(plan.Nodes[0].VMConfigPath)
+		var cfg FirecrackerSlotVMConfig
+		_ = json.Unmarshal(raw, &cfg)
+		last := cfg.Drives[len(cfg.Drives)-1]
+		if last.DriveID != "runner" || !last.IsReadOnly || !strings.HasSuffix(cfg.BootSource.BootArgs, " fc.runner="+dev) {
+			t.Fatalf("cache=%q: %+v args=%s", cache, last, cfg.BootSource.BootArgs)
+		}
+	}
+}
+
+func TestDeniedPorts(t *testing.T) {
+	ports, err := ParsePorts(" 25, 3333 ,,65535")
+	if err != nil || len(ports) != 3 || ports[2] != 65535 {
+		t.Fatalf("ParsePorts = %v %v", ports, err)
+	}
+	for _, bad := range []string{"0", "65536", "x", "25;rm"} {
+		if _, err := ParsePorts(bad); err == nil {
+			t.Errorf("ParsePorts(%q) must fail", bad)
+		}
+	}
+	var many []int
+	for p := 1; p <= 16; p++ {
+		many = append(many, p)
+	}
+	rules := slotFirewall(CISlotPlan{BridgeName: "fcbr1", SubnetCIDR: "172.16.1.0/24"}, SlotJail{}, many...)
+	var got []string
+	for _, r := range rules {
+		if a := strings.Join(r.args(r.op), " "); strings.Contains(a, "multiport") {
+			if !r.blocks() {
+				t.Errorf("%q does not count as a blocking rule", a)
+			}
+			got = append(got, a)
+		}
+	}
+	if len(got) != 2 || !strings.HasSuffix(got[1], "--dports 16 -j DROP") {
+		t.Fatalf("16 ports must be split over two rules: %v", got)
 	}
 }
