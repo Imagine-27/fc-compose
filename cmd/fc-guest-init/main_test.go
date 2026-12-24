@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -64,4 +68,77 @@ func TestParseKernelCmdlineAndVsockHandler(t *testing.T) {
 	handleVsockJITConn(singleCfg, &memVsockConn{in: bytes.NewBufferString("{bad\n"), out: &bytes.Buffer{}})
 	_ = tokenExistsOnDisk()
 	_ = findPostgresBinDir()
+}
+
+func TestNamedSiblingsImageServiceAndUptime(t *testing.T) {
+	siblingProbeTimeout = 50 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	up := ln.Addr().String()
+	_, upPort, _ := net.SplitHostPort(up)
+
+	cfg := parseKernelCmdline("fc.slot=4 fc.service=gh-runner fc.ip=172.16.4.21 fc.siblings=2 fc.svc=postgres16@" + up + ",valkey-8@127.0.0.1:1,junk,@x:1,bad@nohostport")
+	if len(cfg.Named) != 2 || cfg.Named[0].Name != "postgres16" || cfg.Named[1].Addr != "127.0.0.1:1" {
+		t.Fatalf("unexpected named siblings: %+v", cfg.Named)
+	}
+	okList, all := probeNamedSiblings(cfg.Named)
+	if all || len(okList) != 1 || okList[0] != "postgres16" {
+		t.Fatalf("probeNamedSiblings = %v all=%v", okList, all)
+	}
+	if okList, all = probeNamedSiblings(cfg.Named[:1]); !all || len(okList) != 1 {
+		t.Fatalf("a reachable sibling must verify: %v %v", okList, all)
+	}
+	env := namedSiblingEnv(cfg.Named)
+	if len(env) != 2 || env[0] != "FC_SVC_POSTGRES16="+up || env[1] != "FC_SVC_VALKEY_8=127.0.0.1:1" {
+		t.Fatalf("namedSiblingEnv = %v", env)
+	}
+
+	// The runner's proof names the siblings it reached and fails when one is down.
+	raw, _ := json.Marshal(fccompose.JITRunnerPayload{Slot: 4, JobID: 1, Repo: "Imagine-27/fc-compose", RunnerName: "r", Ephemeral: true})
+	conn := &memVsockConn{in: bytes.NewBuffer(append(raw, '\n')), out: &bytes.Buffer{}}
+	handleVsockJITConn(cfg, conn)
+	if !strings.Contains(conn.out.String(), `"all_siblings_healthy":false`) || !strings.Contains(conn.out.String(), `"postgres16"`) {
+		t.Fatalf("expected an unhealthy named-sibling proof, got %s", conn.out.String())
+	}
+
+	for in, want := range map[string]int64{"0.31 0.02\n": 310, "12.5 1": 12500, "": -1, "x y": -1, "-1 0": -1} {
+		if got := guestUptimeMillis(in); got != want {
+			t.Fatalf("guestUptimeMillis(%q) = %d, want %d", in, got, want)
+		}
+	}
+	if got := cacheEnv("/definitely/not/mounted"); got != nil {
+		t.Fatalf("cacheEnv without a mount = %v", got)
+	}
+
+	// No hook in the image: fall back. A hook whose port opens: ready. A hook whose port never
+	// opens: handled, with an error line, after the wait.
+	dir := t.TempDir()
+	port, _ := strconv.Atoi(upPort)
+	svc := guestConfig{Service: "valkey8", Port: port, IP: "172.16.4.11", Slot: 4}
+	if startImageService(svc, filepath.Join(dir, "missing"), time.Second) {
+		t.Fatal("an image without a start hook must fall back")
+	}
+	hook := filepath.Join(dir, "start")
+	if err := os.WriteFile(hook, []byte("exit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !startImageService(svc, hook, 2*time.Second) {
+		t.Fatal("a start hook with an open port must be handled")
+	}
+	svc.Port = 1
+	if !startImageService(svc, hook, 30*time.Millisecond) {
+		t.Fatal("a start hook whose port never opens is still handled")
+	}
 }

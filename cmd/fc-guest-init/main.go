@@ -27,6 +27,122 @@ type guestConfig struct {
 	Port     int
 	CID      int64
 	Siblings int
+	// Named lists the caller-named sibling services from fc.svc, as name@ip:port.
+	Named []namedSibling
+}
+
+type namedSibling struct {
+	Name string
+	Addr string
+}
+
+// parseNamedSiblings reads the fc.svc kernel argument: name@ip:port[,name@ip:port...].
+// Entries that are not in that shape are dropped.
+func parseNamedSiblings(v string) []namedSibling {
+	var out []namedSibling
+	for _, entry := range strings.Split(v, ",") {
+		name, addr, ok := strings.Cut(strings.TrimSpace(entry), "@")
+		if !ok || name == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			continue
+		}
+		out = append(out, namedSibling{Name: name, Addr: addr})
+	}
+	return out
+}
+
+// probeNamedSiblings reports which named siblings accept a TCP connection.
+func probeNamedSiblings(named []namedSibling) ([]string, bool) {
+	var okList []string
+	for _, s := range named {
+		conn, err := net.DialTimeout("tcp", s.Addr, siblingProbeTimeout)
+		if err != nil {
+			continue
+		}
+		_ = conn.Close()
+		okList = append(okList, s.Name)
+	}
+	return okList, len(okList) == len(named)
+}
+
+// namedSiblingEnv gives the job each sibling's address: FC_SVC_POSTGRES16=172.16.4.10:5432.
+func namedSiblingEnv(named []namedSibling) []string {
+	var env []string
+	for _, s := range named {
+		key := strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(s.Name))
+		env = append(env, fmt.Sprintf("FC_SVC_%s=%s", key, s.Addr))
+	}
+	return env
+}
+
+// cacheMountDir is where the guest mounts the tenant's dependency cache drive.
+const cacheMountDir = "/run/cache"
+
+// cacheEnv points the job at the cache drive when one is mounted there.
+func cacheEnv(dir string) []string {
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil || !strings.Contains(string(raw), " "+dir+" ") {
+		return nil
+	}
+	return []string{"FC_CACHE_DIR=" + dir}
+}
+
+// guestUptimeMillis parses the first field of /proc/uptime (seconds since the kernel started).
+func guestUptimeMillis(procUptime string) int64 {
+	fields := strings.Fields(procUptime)
+	if len(fields) == 0 {
+		return -1
+	}
+	secs, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || secs < 0 {
+		return -1
+	}
+	return int64(secs * 1000)
+}
+
+// imageServiceStart is the hook a golden image provides to run its own service.
+const imageServiceStart = "/etc/fc-service/start"
+
+// startImageService runs the image's start hook, waits until the service port accepts a TCP
+// connection on loopback, and prints the readiness line with the guest uptime at that moment.
+// It returns false when the image has no hook, so the caller can fall back.
+func startImageService(cfg guestConfig, hookPath string, wait time.Duration) bool {
+	if _, err := os.Stat(hookPath); err != nil {
+		return false
+	}
+	rawStart, _ := os.ReadFile("/proc/uptime")
+	initMS := guestUptimeMillis(string(rawStart))
+	cmd := exec.Command("/bin/sh", hookPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(),
+		"FC_SERVICE="+cfg.Service,
+		fmt.Sprintf("FC_PORT=%d", cfg.Port),
+		"FC_IP="+cfg.IP,
+		fmt.Sprintf("FC_SLOT=%d", cfg.Slot),
+	)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "FC_SERVICE_ERROR service=%s start hook: %v\n", cfg.Service, err)
+		return true
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			raw, _ := os.ReadFile("/proc/uptime")
+			// init_ms is the guest uptime when the hook started: kernel boot plus this init's
+			// setup. uptime_ms minus init_ms is how long the service itself took to accept.
+			fmt.Printf("FC_SERVICE_READY service=%s engine=image addr=0.0.0.0:%d uptime_ms=%d init_ms=%d\n", cfg.Service, cfg.Port, guestUptimeMillis(string(raw)), initMS)
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	fmt.Fprintf(os.Stderr, "FC_SERVICE_ERROR service=%s port %d did not open within %s\n", cfg.Service, cfg.Port, wait)
+	return true
 }
 
 func parseKernelCmdline(cmdline string) guestConfig {
@@ -67,6 +183,8 @@ func parseKernelCmdline(cmdline string) guestConfig {
 			if n, err := strconv.Atoi(v); err == nil {
 				cfg.Siblings = n
 			}
+		case "fc.svc":
+			cfg.Named = parseNamedSiblings(v)
 		}
 	}
 	return cfg
@@ -226,6 +344,9 @@ func main() {
 		serveVsockJITRunner(cfg)
 
 	default:
+		if startImageService(cfg, imageServiceStart, 60*time.Second) {
+			parkGuestPID1()
+		}
 		mux := http.NewServeMux()
 		handler := func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -278,6 +399,8 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	allOK := true
 	if cfg.Siblings == 0 {
 		siblings = []string{"single-vm-runner"}
+	} else if len(cfg.Named) > 0 {
+		siblings, allOK = probeNamedSiblings(cfg.Named)
 	} else {
 		siblings, allOK = probeSiblings(cfg.Slot)
 	}
@@ -374,6 +497,8 @@ func executeEphemeralCommand(cfg guestConfig, payload fccompose.JITRunnerPayload
 		"GITHUB_WORKSPACE="+workDir,
 		"RUNNER_TEMP=/scratch/tmp",
 	)
+	cmd.Env = append(cmd.Env, namedSiblingEnv(cfg.Named)...)
+	cmd.Env = append(cmd.Env, cacheEnv(cacheMountDir)...)
 	exitCode := 0
 	if err := cmd.Run(); err != nil {
 		exitCode = 1

@@ -17,6 +17,10 @@ type ServiceSpec struct {
 	URL       string   `json:"url"`
 	HealthURL string   `json:"health_url,omitempty"`
 	DependsOn []string `json:"depends_on"`
+	// Image is the golden rootfs base name (<Image>.ext4 in the golden dir); empty means Name.
+	Image string `json:"image,omitempty"`
+	// MemMiB is the guest memory for this microVM; 0 keeps the engine default for its role.
+	MemMiB int64 `json:"mem_mib,omitempty"`
 }
 
 // DefaultTopology returns the canonical 11-service Zero-YAML MicroVM Compose DAG.

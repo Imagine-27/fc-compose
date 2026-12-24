@@ -1,0 +1,27 @@
+# Coverage Matrix — `Imagine-27/fc-compose`
+
+One number per lane. A number from one lane says nothing about another.
+
+## Unit lane — `go test -cover ./...`, the Go half of `make test` (measured 2026-12-23)
+
+| Package | Statements | Source |
+|---|---|---|
+| `cmd/fc-compose` | 92.4% | measured, `go test -cover` |
+| `cmd/fc-guest-init` | 40.1% | measured, `go test -cover` |
+| `pkg/fccompose` | 90.7% | measured, `go test -cover` |
+
+## Boot lane — Firecracker CI E2E workflow
+
+Boots the built-in topology under `/dev/kvm` on every pull request. It passes or fails; it reports no statement coverage.
+
+## Lanes not measured
+
+| Lane | What is missing | What would measure it |
+|---|---|---|
+| Guest init as PID 1 | Most of `cmd/fc-guest-init` (mounts, network, service start, power-off) runs only inside a guest, so the unit lane cannot reach it | A coverage build of the guest init that writes its counters to the scratch drive before power-off |
+| Named siblings in this repository's CI | The E2E workflow boots the built-in topology, not `-siblings`; that path is booted by a downstream image build | An E2E job here that boots two small named images |
+| Rust crates | `make test` runs them; no coverage is taken | `cargo llvm-cov` in CI |
+
+## History
+
+- 2026-12-23: first version, with `ci-exec -siblings`, `-runner-image` and `-cache-drive`.

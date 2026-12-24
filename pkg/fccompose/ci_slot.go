@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -67,6 +68,18 @@ type CISlotNode struct {
 	ScratchDrivePath string `json:"scratch_drive_path"`
 	VMConfigPath     string `json:"vm_config_path"`
 	PID              int    `json:"pid,omitempty"`
+	// HealthScheme "tcp" means ready when the port accepts a connection.
+	HealthScheme string `json:"health_scheme,omitempty"`
+	// MemMiB overrides the role default guest memory when > 0.
+	MemMiB int64 `json:"mem_mib,omitempty"`
+	// CacheDrivePath, on the runner only, is a host block device or file attached read-write as
+	// a third drive; the guest mounts it at /run/cache and sets FC_CACHE_DIR for the job.
+	CacheDrivePath string `json:"cache_drive_path,omitempty"`
+}
+
+// nodeLogPath is where the VMM's console output for a node is written.
+func nodeLogPath(n CISlotNode) string {
+	return filepath.Join(filepath.Dir(n.VMConfigPath), fmt.Sprintf("%s.log", n.Name))
 }
 
 // CISlotPlan holds the verified network, vsock, and multi-microVM execution plan for one CI job slot (#1, #3).
@@ -154,6 +167,14 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 		if len(vsockPath) > 90 {
 			vsockPath = filepath.Join("/tmp", fmt.Sprintf("fc-s%02d-j%d-%s.vsock", slot, jobID, s.Name))
 		}
+		image := s.Image
+		if image == "" {
+			image = s.Name
+		}
+		scheme := ""
+		if strings.HasPrefix(s.HealthURL, "tcp://") {
+			scheme = "tcp"
+		}
 		nodes = append(nodes, CISlotNode{
 			ServiceID:        s.ID,
 			Name:             s.Name,
@@ -165,9 +186,11 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 			GuestMAC:         mac,
 			GuestCID:         cid,
 			VsockPath:        vsockPath,
-			GoldenRootfsPath: filepath.Join(goldenDir, fmt.Sprintf("%s.ext4", s.Name)),
+			GoldenRootfsPath: filepath.Join(goldenDir, fmt.Sprintf("%s.ext4", image)),
 			ScratchDrivePath: filepath.Join(slotDir, fmt.Sprintf("%s-scratch.ext4", s.Name)),
 			VMConfigPath:     filepath.Join(slotDir, fmt.Sprintf("vm-%s.json", s.Name)),
+			HealthScheme:     scheme,
+			MemMiB:           s.MemMiB,
 		})
 	}
 	if !hasRunner {
@@ -340,9 +363,21 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 			"console=ttyS0 console=ttyAMA0 reboot=k panic=1 pci=off init=/sbin/fc-init fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1 fc.port=%d fc.cid=%d fc.siblings=%d",
 			plan.Slot, n.Name, n.GuestIP, plan.Slot, n.Port, n.GuestCID, siblingsCount,
 		)
+		if !n.IsRunner && n.HealthScheme == "tcp" {
+			// A named sibling is waited on by the runner, and writing the kernel's boot log to
+			// the emulated serial port is the slowest part of its start. Warnings, errors and
+			// everything the guest init prints are still written.
+			cfg.BootSource.BootArgs = "quiet " + cfg.BootSource.BootArgs
+		}
+		if svc := siblingAddrs(plan); n.IsRunner && svc != "" {
+			cfg.BootSource.BootArgs += " fc.svc=" + svc
+		}
 		cfg.Drives = []FirecrackerDrive{
 			{DriveID: "rootfs", PathOnHost: n.GoldenRootfsPath, IsRootDevice: true, IsReadOnly: true},
 			{DriveID: "scratch", PathOnHost: n.ScratchDrivePath, IsRootDevice: false, IsReadOnly: false},
+		}
+		if n.IsRunner && n.CacheDrivePath != "" {
+			cfg.Drives = append(cfg.Drives, FirecrackerDrive{DriveID: "cache", PathOnHost: n.CacheDrivePath, IsRootDevice: false, IsReadOnly: false})
 		}
 		cfg.NetworkInterfaces = []FirecrackerNIC{
 			{IfaceID: "eth0", GuestMAC: n.GuestMAC, HostDevName: n.TAPDevice},
@@ -359,6 +394,9 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 			if nodeMem > 128 {
 				nodeMem = 128
 			}
+		}
+		if !n.IsRunner && n.MemMiB > 0 {
+			nodeMem = n.MemMiB
 		}
 		cfg.MachineConfig.VCPUCount = nodeVCPU
 		cfg.MachineConfig.MemSizeMiB = nodeMem
