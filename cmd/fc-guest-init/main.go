@@ -385,6 +385,13 @@ func main() {
 		parkGuestPID1()
 
 	case "gh-runner":
+		if _, err := os.Stat(imageWritableRoot); err == nil {
+			if err := enterWritableRoot("/scratch/.root", "/mnt"); err != nil {
+				fmt.Fprintf(os.Stderr, "FC_WRITABLE_ROOT_ERROR %v\n", err)
+			} else {
+				fmt.Printf("FC_WRITABLE_ROOT slot=%d\n", cfg.Slot)
+			}
+		}
 		serveVsockJITRunner(cfg)
 
 	default:
@@ -481,6 +488,23 @@ func handleVsockJITConn(cfg guestConfig, rwc io.ReadWriteCloser) {
 	}
 }
 
+// An image may ask two things of the runner's guest. The file imageWritableRoot asks for a system
+// disk the job can change: the image stays read-only underneath and every change goes to the
+// job's own drive. The program imageRunnerExec, when present, is started in place of the job's
+// command, with that command as its arguments, so an image can start a daemon or change user first.
+const (
+	imageWritableRoot = "/etc/fc-runner/writable"
+	imageRunnerExec   = "/etc/fc-runner/exec"
+)
+
+// jobCommand is the command that starts a job: argv itself, or the image's program given argv.
+func jobCommand(hook string, argv ...string) *exec.Cmd {
+	if info, err := os.Stat(hook); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		argv = append([]string{hook}, argv...)
+	}
+	return exec.Command(argv[0], argv[1:]...)
+}
+
 func guestIsolatedEnv(slot int64) []string {
 	return []string{
 		"RUNNER_ALLOW_RUNASROOT=1",
@@ -532,7 +556,7 @@ func executeEphemeralCommand(cfg guestConfig, payload guestwire.JITRunnerPayload
 		shellBin = "/bin/sh"
 	}
 	fmt.Printf("\nFC_EXEC_BEGIN slot=%d job=%d\n", cfg.Slot, payload.JobID)
-	cmd := exec.Command(shellBin, "-c", payload.ExecCommand)
+	cmd := jobCommand(imageRunnerExec, shellBin, "-c", payload.ExecCommand)
 	cmd.Dir = workDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -570,7 +594,7 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerP
 	_ = os.RemoveAll(filepath.Join(mergedDir, "_work"))
 	_ = os.Symlink("/scratch/work", filepath.Join(mergedDir, "_work"))
 
-	cmd := exec.Command(filepath.Join(mergedDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
+	cmd := jobCommand(imageRunnerExec, filepath.Join(mergedDir, "bin", "Runner.Listener"), "run", "--jitconfig", payload.EncodedJITConfig)
 	cmd.Dir = mergedDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
