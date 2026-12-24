@@ -162,6 +162,16 @@ func TestCIExecNamedSiblingFlags(t *testing.T) {
 	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-runner-image", "../x", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected a bad -runner-image to exit 1, got %d", code)
 	}
+	// A jail that would run as root, or a jail user without a jailer, is refused.
+	for _, bad := range [][]string{{"-jailer-bin", "/usr/local/bin/jailer"}, {"-jail-uid", "500001"}} {
+		for _, sub := range []string{"ci-exec", "ci-smoke"} {
+			errBuf.Reset()
+			args := append([]string{sub, "-kernel-path", "/bin/sh", "-build-dir", t.TempDir(), "-cmd", "true"}, bad...)
+			if code := run(args, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "jail UID") {
+				t.Fatalf("%s %v: code=%d %s", sub, bad, code, errBuf.String())
+			}
+		}
+	}
 	// A well-formed request reaches the engine and fails only because no golden image exists here.
 	errBuf.Reset()
 	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-golden-dir", t.TempDir(), "-build-dir", t.TempDir(), "-siblings", "postgres16:5432,valkey8:6379", "-runner-image", "toolchain-go", "-cache-drive", "/dev/null", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {

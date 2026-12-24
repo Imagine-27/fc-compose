@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"go/parser"
+	"go/token"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,8 +13,35 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Imagine-27/fc-compose/pkg/fccompose"
+	"github.com/Imagine-27/fc-compose/pkg/guestwire"
 )
+
+// The guest init is built into every golden image. If it imported the host engine, any change
+// to the engine would change every image's SHA-256, as the jailer work did on 2026-12-23.
+func TestGuestInitImportsOnlyTheWireFormat(t *testing.T) {
+	const module = "github.com/Imagine-27/fc-compose/"
+	for dir, allowed := range map[string]string{".": module + "pkg/guestwire", "../../pkg/guestwire": ""} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no Go files in %s: %v", dir, err)
+		}
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, imp := range parsed.Imports {
+				path, _ := strconv.Unquote(imp.Path.Value)
+				if strings.HasPrefix(path, module) && path != allowed {
+					t.Errorf("%s imports %s", f, path)
+				}
+			}
+		}
+	}
+}
 
 type memVsockConn struct {
 	in  *bytes.Buffer
@@ -30,7 +59,7 @@ func TestParseKernelCmdlineAndVsockHandler(t *testing.T) {
 		t.Fatalf("unexpected parsed cmdline: %+v", cfg)
 	}
 
-	payload := fccompose.JITRunnerPayload{
+	payload := guestwire.JITRunnerPayload{
 		Slot:             3,
 		JobID:            9901,
 		Repo:             "Imagine-27/fc-compose",
@@ -106,7 +135,7 @@ func TestNamedSiblingsImageServiceAndUptime(t *testing.T) {
 	}
 
 	// The runner's proof names the siblings it reached and fails when one is down.
-	raw, _ := json.Marshal(fccompose.JITRunnerPayload{Slot: 4, JobID: 1, Repo: "Imagine-27/fc-compose", RunnerName: "r", Ephemeral: true})
+	raw, _ := json.Marshal(guestwire.JITRunnerPayload{Slot: 4, JobID: 1, Repo: "Imagine-27/fc-compose", RunnerName: "r", Ephemeral: true})
 	conn := &memVsockConn{in: bytes.NewBuffer(append(raw, '\n')), out: &bytes.Buffer{}}
 	handleVsockJITConn(cfg, conn)
 	if !strings.Contains(conn.out.String(), `"all_siblings_healthy":false`) || !strings.Contains(conn.out.String(), `"postgres16"`) {

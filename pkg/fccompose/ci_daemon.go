@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Imagine-27/fc-compose/pkg/guestwire"
 )
 
 // VerifyGitHubWebhookSignature checks GitHub's X-Hub-Signature-256 HMAC-SHA256 header in constant time (#2).
@@ -50,16 +52,7 @@ type GitHubWorkflowJobEvent struct {
 }
 
 // JITRunnerPayload is delivered exclusively in memory over virtio-vsock to the runner microVM (#2, #5).
-type JITRunnerPayload struct {
-	Slot             int64    `json:"slot"`
-	JobID            int64    `json:"job_id"`
-	Repo             string   `json:"repo"`
-	RunnerName       string   `json:"runner_name"`
-	Labels           []string `json:"labels"`
-	EncodedJITConfig string   `json:"encoded_jit_config"`
-	ExecCommand      string   `json:"exec_command,omitempty"`
-	Ephemeral        bool     `json:"ephemeral"`
-}
+type JITRunnerPayload = guestwire.JITRunnerPayload
 
 // JITConfigMinter requests a single-use GitHub Actions --jitconfig token for one queued job.
 type JITConfigMinter interface {

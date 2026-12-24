@@ -142,8 +142,10 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 		fmt.Sprintf("ip link set %s up", bridge),
 		// Drop all cross-slot traffic between fcbr<slot> and every other fcbr* bridge (#1).
 		fmt.Sprintf("iptables -I FORWARD -i %s -o fcbr+ ! -o %s -j DROP", bridge, bridge),
-		// Block guest access to EC2 instance metadata (169.254.169.254) from inside CI microVMs.
-		fmt.Sprintf("iptables -I FORWARD -i %s -d 169.254.169.254/32 -j DROP", bridge),
+		// Block guest access to every link-local service, EC2 instance metadata (169.254.169.254) included.
+		fmt.Sprintf("iptables -I FORWARD -i %s -d 169.254.0.0/16 -j DROP", bridge),
+		// Block guest access to services on the host itself.
+		fmt.Sprintf("iptables -I INPUT -i %s -j DROP", bridge),
 	}
 
 	ordered := BootOrder(specs)
