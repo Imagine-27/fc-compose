@@ -6,13 +6,13 @@ One number per lane. A number from one lane says nothing about another.
 
 | Package | Statements | Source |
 |---|---|---|
-| `cmd/fc-compose` | 92.4% | measured, `go test -cover` |
+| `cmd/fc-compose` | 92.9% | measured, `go test -cover` |
 | `cmd/fc-guest-init` | 40.1% | measured, `go test -cover` |
-| `pkg/fccompose` | 90.7% | measured, `go test -cover` |
+| `pkg/fccompose` | 90.6% | measured, `go test -cover` |
 
 ## Boot lane — Firecracker CI E2E workflow
 
-Boots the built-in topology under `/dev/kvm` on every pull request. It passes or fails; it reports no statement coverage.
+Boots the built-in topology under `/dev/kvm` on every pull request, once without the jail and once with it, and runs `TestJailEscapeReal`: ten escape attempts that must fail in the jail and succeed outside it. It passes or fails; it reports no statement coverage.
 
 ## Lanes not measured
 
@@ -24,4 +24,5 @@ Boots the built-in topology under `/dev/kvm` on every pull request. It passes or
 
 ## History
 
+- 2026-12-23: `-jailer-bin` and `-jail-uid`, with the jailed boot and the escape test.
 - 2026-12-23: first version, with `ci-exec -siblings`, `-runner-image` and `-cache-drive`.

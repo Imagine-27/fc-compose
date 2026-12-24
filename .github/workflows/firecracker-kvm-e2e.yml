@@ -29,7 +29,8 @@ jobs:
           echo "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a  /tmp/fc-e2e/fc.tgz" | sha256sum -c -
           tar -xzf /tmp/fc-e2e/fc.tgz -C /tmp/fc-e2e/bin --strip-components=1
           mv /tmp/fc-e2e/bin/firecracker-v1.19.0-x86_64 /tmp/fc-e2e/bin/firecracker
-          chmod +x /tmp/fc-e2e/bin/firecracker
+          mv /tmp/fc-e2e/bin/jailer-v1.19.0-x86_64 /tmp/fc-e2e/bin/jailer
+          chmod +x /tmp/fc-e2e/bin/firecracker /tmp/fc-e2e/bin/jailer
           /tmp/fc-e2e/bin/firecracker --version
 
           curl -fsSL -o /tmp/fc-e2e/kernel/vmlinux \
@@ -67,11 +68,19 @@ jobs:
             -vcpu 1 \
             -mem-mib 128
 
-      - name: Boot Slot #2 (fcbr2 172.16.2.0/24 · jgrant27/goast) & Verify 12-Repo Fleet + Zero Leaked VMMs
+      - name: Escape regression — a hostile process in the jail fails 10 of 10 attempts that succeed without it
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go test -c -o /tmp/fc-e2e/bin/fccompose.test ./pkg/fccompose
+          sudo FC_JAIL_REAL=/tmp/fc-e2e/bin/jailer /tmp/fc-e2e/bin/fccompose.test -test.run '^TestJailEscapeReal$' -test.v
+
+      - name: Boot Slot #2 jailed (fcbr2 172.16.2.0/24 · jgrant27/goast) & Verify 12-Repo Fleet + Zero Leaked VMMs
         run: |
           set -euo pipefail
           sudo /tmp/fc-e2e/bin/fc-compose ci-smoke \
             -slot 2 \
+            -jailer-bin /tmp/fc-e2e/bin/jailer \
+            -jail-uid 500002 \
             -job-id 42002 \
             -repo jgrant27/goast \
             -fc-bin /tmp/fc-e2e/bin/firecracker \

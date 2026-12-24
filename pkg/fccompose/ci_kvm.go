@@ -95,11 +95,13 @@ type KVMFirecrackerSlotBackend struct {
 	ExportDir      string
 	// CacheDrivePath is attached read-write to the runner as a third drive (guest: /run/cache).
 	CacheDrivePath string
-	Runner         HostCommandRunner
-	Prober         HealthProber
-	ReadyTimeout   time.Duration
-	PollInterval   time.Duration
-	OnSlotExited   func(plan CISlotPlan)
+	// Jail, when enabled, runs every VMM of the slot under Firecracker's jailer.
+	Jail         SlotJail
+	Runner       HostCommandRunner
+	Prober       HealthProber
+	ReadyTimeout time.Duration
+	PollInterval time.Duration
+	OnSlotExited func(plan CISlotPlan)
 
 	mu         sync.Mutex
 	activeVMs  map[int64][]runningSlotVM
@@ -192,6 +194,10 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	if !SlotValid(plan.Slot) {
 		return fmt.Errorf("fccompose: invalid slot %d", plan.Slot)
 	}
+	plan, err := b.useJailSockets(plan)
+	if err != nil {
+		return err
+	}
 	if err := WriteSlotVMConfigs(plan, b.KernelPath, b.VCPU, b.MemMiB); err != nil {
 		return err
 	}
@@ -233,16 +239,21 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	if err := b.Runner.Run(ctx, "ip", "link", "set", plan.BridgeName, "up"); err != nil {
 		return err
 	}
-	_ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", plan.SubnetCIDR, "!", "-d", "172.16.0.0/16", "-j", "MASQUERADE")
-	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-o", plan.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
-	_ = b.Runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
+	for _, r := range slotFirewall(plan, b.Jail) {
+		if err := b.Runner.Run(ctx, r.bin, r.args(r.op)...); err != nil && r.blocks() {
+			_ = b.TeardownSlot(context.Background(), plan)
+			return fmt.Errorf("fccompose: slot %d isolation rule not installed: %w", plan.Slot, err)
+		}
+	}
 
 	for _, n := range plan.Nodes {
 		_ = b.Runner.Run(ctx, "ip", "link", "del", n.TAPDevice)
-		if err := b.Runner.Run(ctx, "ip", "tuntap", "add", "dev", n.TAPDevice, "mode", "tap"); err != nil {
+		tapArgs := []string{"tuntap", "add", "dev", n.TAPDevice, "mode", "tap"}
+		if b.Jail.Enabled() {
+			// The unprivileged VMM may attach to this TAP device and to no other.
+			tapArgs = append(tapArgs, "user", fmt.Sprintf("%d", b.Jail.UID))
+		}
+		if err := b.Runner.Run(ctx, "ip", tapArgs...); err != nil {
 			_ = b.TeardownSlot(context.Background(), plan)
 			return err
 		}
@@ -271,7 +282,7 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 				return fmt.Errorf("fccompose: CanBootInLayer refused %s (layer=%d healthy=%d)", n.Name, n.Layer, healthyLayer)
 			}
 			logPath := filepath.Join(filepath.Dir(n.VMConfigPath), fmt.Sprintf("%s.log", n.Name))
-			pid, stopFn, err := b.Runner.StartDaemon(ctx, logPath, b.FirecrackerBin, "--no-api", "--config-file", n.VMConfigPath)
+			pid, stopFn, err := b.startNode(ctx, plan.Slot, n, logPath)
 			if err != nil {
 				_ = b.TeardownSlot(context.Background(), plan)
 				return fmt.Errorf("fccompose: boot microVM %s: %w", n.Name, err)
@@ -294,6 +305,11 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 		}
 		healthyLayer = layer
 	}
+	// The job's token is delivered only to a slot whose every VMM is provably jailed.
+	if err := b.verifyJails(plan); err != nil {
+		_ = b.TeardownSlot(context.Background(), plan)
+		return err
+	}
 
 	// 3. Stream ephemeral --jitconfig over virtio-vsock port 10443 & verify cross-VM sibling mesh (#2)
 	var runnerNode CISlotNode
@@ -315,6 +331,76 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	if payload.EncodedJITConfig != "" && payload.EncodedJITConfig != "EPHEMERAL_VSOCK_RAM_ONLY_SMOKE_JIT_TOKEN" {
 		runnerLog := filepath.Join(filepath.Dir(runnerNode.VMConfigPath), fmt.Sprintf("%s.log", runnerNode.Name))
 		go b.watchEphemeralRunnerExit(plan, runnerLog)
+	}
+	return nil
+}
+
+// resolvedPath follows symlinks, as the jailer does before it names the jail directory.
+func resolvedPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
+}
+
+// useJailSockets points each node's vsock path at the socket its jailed VMM will create.
+func (b *KVMFirecrackerSlotBackend) useJailSockets(plan CISlotPlan) (CISlotPlan, error) {
+	if err := b.Jail.Validate(); err != nil || !b.Jail.Enabled() {
+		return plan, err
+	}
+	plan.Nodes = append([]CISlotNode(nil), plan.Nodes...)
+	for i, n := range plan.Nodes {
+		_, _, root := jailDirs(plan.Slot, n, resolvedPath(b.FirecrackerBin))
+		sock := filepath.Join(root, "v.sock")
+		if len(sock) > maxUnixSocketPath {
+			return plan, fmt.Errorf("fccompose: jail socket path is %d bytes, longer than %d; use a shorter build directory: %s", len(sock), maxUnixSocketPath, sock)
+		}
+		plan.Nodes[i].VsockPath = sock
+	}
+	return plan, nil
+}
+
+// startNode launches one VMM, under the jailer when the backend has a jail.
+func (b *KVMFirecrackerSlotBackend) startNode(ctx context.Context, slot int64, n CISlotNode, logPath string) (int, func() error, error) {
+	if !b.Jail.Enabled() {
+		return b.Runner.StartDaemon(ctx, logPath, b.FirecrackerBin, "--no-api", "--config-file", n.VMConfigPath)
+	}
+	jn, err := b.Jail.prepare(slot, n, b.FirecrackerBin)
+	if err != nil {
+		return 0, nil, err
+	}
+	_, stopJailer, err := b.Runner.StartDaemon(ctx, logPath, b.Jail.JailerBin, jn.args...)
+	if err != nil {
+		return 0, nil, err
+	}
+	// The jailer exits once the VMM runs in its own PID namespace, so the VMM is stopped
+	// through its cgroup and not through the process started here.
+	stop := func() error { return errors.Join(b.Jail.kill(jn.id), stopJailer()) }
+	pid, err := b.Jail.pid(ctx, jn)
+	if err != nil {
+		_ = stop()
+		raw, _ := os.ReadFile(logPath)
+		return 0, nil, fmt.Errorf("%w; output:\n%s", err, raw)
+	}
+	return pid, stop, nil
+}
+
+// verifyJails checks every running VMM of the slot against the kernel's record of it.
+func (b *KVMFirecrackerSlotBackend) verifyJails(plan CISlotPlan) error {
+	if !b.Jail.Enabled() {
+		return nil
+	}
+	b.mu.Lock()
+	vms := append([]runningSlotVM(nil), b.activeVMs[plan.Slot]...)
+	b.mu.Unlock()
+	if len(vms) != len(plan.Nodes) {
+		return fmt.Errorf("fccompose: slot %d has %d running microVMs, planned %d", plan.Slot, len(vms), len(plan.Nodes))
+	}
+	for _, vm := range vms {
+		_, dir, root := jailDirs(plan.Slot, vm.node, resolvedPath(b.FirecrackerBin))
+		if err := b.Jail.Verify(jailedNode{id: jailID(plan.Slot, vm.node), dir: dir, root: root}, vm.pid); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -398,33 +484,69 @@ func (b *KVMFirecrackerSlotBackend) TeardownSlot(ctx context.Context, plan CISlo
 			_ = vm.stopFn()
 		}
 	}
-	if strings.TrimSpace(b.ExportDir) != "" {
-		for _, n := range plan.Nodes {
-			if n.IsRunner && n.ScratchDrivePath != "" {
-				if _, err := os.Stat(n.ScratchDrivePath); err == nil {
-					mnt := filepath.Join(filepath.Dir(n.ScratchDrivePath), "export-mnt")
-					_ = os.MkdirAll(mnt, 0o755)
-					_ = os.MkdirAll(b.ExportDir, 0o755)
-					if b.Runner.Run(ctx, "mount", "-o", "loop,ro,noload", n.ScratchDrivePath, mnt) == nil {
-						src := filepath.Join(mnt, "export")
-						_ = b.Runner.Run(ctx, "sh", "-c", fmt.Sprintf("[ ! -d %q ] || cp -a %q/. %q/", src, src, b.ExportDir))
-						_ = b.Runner.Run(ctx, "umount", mnt)
-					}
-				}
-			}
-		}
-	}
+	exportErr := b.harvestExport(ctx, plan)
 	for _, n := range plan.Nodes {
 		_ = b.Runner.Run(ctx, "ip", "link", "del", n.TAPDevice)
 	}
-	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "169.254.169.254/32", "-j", "DROP")
-	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-d", "172.16.0.0/16", "!", "-o", plan.BridgeName, "-j", "DROP")
-	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-o", plan.BridgeName, "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-i", plan.BridgeName, "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-D", "FORWARD", "-o", plan.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-	_ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-D", "POSTROUTING", "-s", plan.SubnetCIDR, "!", "-d", "172.16.0.0/16", "-j", "MASQUERADE")
 	_ = b.Runner.Run(ctx, "ip", "link", "del", plan.BridgeName)
-	return WipeSlotEphemeralArtifacts(plan)
+	// Blocking rules go last, after the bridge they guard is gone.
+	rules := slotFirewall(plan, b.Jail)
+	for i := len(rules) - 1; i >= 0; i-- {
+		_ = b.Runner.Run(ctx, rules[i].bin, rules[i].args("-D")...)
+	}
+	var jailErr error
+	if b.Jail.Enabled() {
+		for _, n := range plan.Nodes {
+			_, dir, root := jailDirs(plan.Slot, n, resolvedPath(b.FirecrackerBin))
+			jailErr = errors.Join(jailErr, b.Jail.remove(jailedNode{id: jailID(plan.Slot, n), dir: dir, root: root}))
+		}
+	}
+	return errors.Join(exportErr, jailErr, WipeSlotEphemeralArtifacts(plan))
+}
+
+// harvestExport copies /scratch/export out of the runner's drive into ExportDir. The guest had
+// full control of that filesystem, so the host kernel never mounts it: debugfs reads it in user
+// space, and in a jailed slot it runs as the slot's unprivileged user, which also means no file
+// it writes can be owned by root.
+func (b *KVMFirecrackerSlotBackend) harvestExport(ctx context.Context, plan CISlotPlan) error {
+	if strings.TrimSpace(b.ExportDir) == "" {
+		return nil
+	}
+	for _, n := range plan.Nodes {
+		if !n.IsRunner || n.ScratchDrivePath == "" {
+			continue
+		}
+		if _, err := os.Stat(n.ScratchDrivePath); err != nil {
+			continue
+		}
+		staging := filepath.Join(filepath.Dir(n.ScratchDrivePath), "export-staging")
+		if err := os.MkdirAll(staging, 0o700); err != nil {
+			return err
+		}
+		cmd := []string{"debugfs", "-R", fmt.Sprintf("rdump /export %q", staging), n.ScratchDrivePath}
+		if b.Jail.Enabled() {
+			if err := b.Jail.own(staging); err != nil {
+				return err
+			}
+			uid := fmt.Sprintf("%d", b.Jail.UID)
+			cmd = append([]string{"setpriv", "--reuid", uid, "--regid", uid, "--clear-groups", "--no-new-privs"}, cmd...)
+		}
+		if err := b.Runner.Run(ctx, cmd[0], cmd[1:]...); err != nil {
+			return fmt.Errorf("fccompose: read the job's exported files: %w", err)
+		}
+		// A job that exported nothing has no such directory.
+		src := filepath.Join(staging, "export")
+		if st, err := os.Lstat(src); err != nil || !st.IsDir() {
+			continue
+		}
+		if err := os.MkdirAll(b.ExportDir, 0o755); err != nil {
+			return err
+		}
+		if err := b.Runner.Run(ctx, "cp", "-a", src+"/.", b.ExportDir+"/"); err != nil {
+			return fmt.Errorf("fccompose: copy the job's exported files: %w", err)
+		}
+	}
+	return nil
 }
 
 // CISmokeReport summarizes a full live multi-microVM Firecracker /dev/kvm CI slot boot + vsock JIT verification.
@@ -551,6 +673,11 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 	bootDur := time.Since(t0).Round(time.Millisecond)
 	proof, _ := backend.LastProof(slot)
 	readyMS := SiblingReadyMillis(plan)
+	if out != nil && backend.Jail.Enabled() {
+		for _, n := range plan.Nodes {
+			_, _ = fmt.Fprintf(out, "FC_JAIL_VERIFIED name=%s uid=%d chroot=yes caps=0 seccomp=filter pid_ns=own mnt_ns=own cgroup=%s/%s\n", n.Name, backend.Jail.UID, jailParentCgroup, jailID(plan.Slot, n))
+		}
+	}
 	if out != nil {
 		for _, n := range plan.Nodes {
 			if tm, ok := readyMS[n.Name]; ok {
@@ -593,7 +720,11 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 		}
 		time.Sleep(poll)
 	}
-	_ = backend.TeardownSlot(context.Background(), plan)
+	// The guest's exit code stands either way; what teardown left behind is reported, not hidden.
+	downErr := backend.TeardownSlot(context.Background(), plan)
+	if downErr != nil && out != nil {
+		_, _ = fmt.Fprintf(out, "FC_TEARDOWN_INCOMPLETE slot=%d: %v\n", slot, downErr)
+	}
 	return CISmokeReport{
 		Slot:         slot,
 		Bridge:       plan.BridgeName,
@@ -602,7 +733,7 @@ func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, 
 		BootDuration: bootDur.String(),
 		Proof:        proof,
 		FleetRepos:   len(DefaultCodeRepoFleet()),
-		TornDown:     true,
+		TornDown:     downErr == nil,
 		SiblingReady: readyMS,
 	}, exitCode, nil
 }

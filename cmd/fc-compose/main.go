@@ -94,6 +94,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciScratchMiB := fs.Int64("scratch-mib", 4096, "Ephemeral scratch ext4 disk size in MiB for ci-exec (>= 512)")
 	ciSiblings := fs.String("siblings", "", "Sibling microVMs to boot beside the runner for ci-exec: name:port[:mem_mib[:id]],... (image <name>.ext4, id N at 172.16.<slot>.<10+N>, TCP readiness)")
 	ciRunnerImage := fs.String("runner-image", "", "Golden rootfs base name for the ci-exec runner (<name>.ext4 in -golden-dir; default gh-runner)")
+	ciJailerBin := fs.String("jailer-bin", "", "Path to Firecracker's jailer; when set, ci-exec and ci-smoke run every microVM in a chroot as -jail-uid with cgroup limits, and refuse the job if that is not in force")
+	ciJailUID := fs.Int64("jail-uid", 0, "Unprivileged UID and GID for this slot's jailed microVMs (1000 or higher; give each slot its own)")
 	ciCacheDrive := fs.String("cache-drive", "", "Host block device or file attached read-write to the ci-exec runner as a dependency cache (guest: /run/cache)")
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -274,6 +276,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		var kvmBackend *fccompose.KVMFirecrackerSlotBackend
 		kvmBackend, err = fccompose.NewKVMFirecrackerSlotBackend(*ciFCBin, kpath, *vcpu, *memMiB)
 		if err == nil {
+			kvmBackend.Jail = fccompose.SlotJail{JailerBin: *ciJailerBin, UID: *ciJailUID}
 			res, err = fccompose.RunCISmokeE2E(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir)
 		}
 	case "ci-exec":
@@ -295,6 +298,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				kvmBackend.ExportDir = *ciExportDir
 				kvmBackend.ScratchSizeMiB = *ciScratchMiB
 				kvmBackend.CacheDrivePath = *ciCacheDrive
+				kvmBackend.Jail = fccompose.SlotJail{JailerBin: *ciJailerBin, UID: *ciJailUID}
 				var exitCode int
 				if *ciSiblings == "" && *ciRunnerImage == "" {
 					res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
