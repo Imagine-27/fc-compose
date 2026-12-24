@@ -19,6 +19,10 @@ func mountOverlay(_, _, _, _ string) error {
 	return nil
 }
 
+func enterWritableRoot(_, _ string) error {
+	return nil
+}
+
 func syncGuestDisks() {}
 
 func poweroffGuest() {}

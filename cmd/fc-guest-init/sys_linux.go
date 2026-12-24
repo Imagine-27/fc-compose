@@ -80,6 +80,29 @@ func mountOverlay(lowerDir, upperDir, workDir, mergedDir string) error {
 	return syscall.Mount("overlay", mergedDir, "overlay", 0, opts)
 }
 
+// enterWritableRoot lays the read-only root under a layer kept in dir, on the job's own drive, and
+// makes the result this machine's root. Everything mounted so far moves along.
+func enterWritableRoot(dir, at string) error {
+	if err := mountOverlay("/", dir+"/upper", dir+"/work", at); err != nil {
+		return fmt.Errorf("overlay: %w", err)
+	}
+	for _, m := range []string{"/proc", "/sys", "/dev", "/run", "/tmp", "/scratch"} {
+		if err := syscall.Mount(m, at+m, "", syscall.MS_MOVE, ""); err != nil {
+			return fmt.Errorf("move %s: %w", m, err)
+		}
+	}
+	if err := os.Chdir(at); err != nil {
+		return err
+	}
+	if err := syscall.Mount(".", "/", "", syscall.MS_MOVE, ""); err != nil {
+		return fmt.Errorf("move root: %w", err)
+	}
+	if err := syscall.Chroot("."); err != nil {
+		return fmt.Errorf("chroot: %w", err)
+	}
+	return os.Chdir("/")
+}
+
 func syncGuestDisks() {
 	syscall.Sync()
 }

@@ -208,3 +208,22 @@ func TestActionsRunnerDriveAndJobResult(t *testing.T) {
 		}
 	}
 }
+
+func TestJobCommandGoesThroughTheImagesProgram(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "exec")
+	if got := jobCommand(hook, "/bin/sh", "-c", "true").Args; strings.Join(got, " ") != "/bin/sh -c true" {
+		t.Fatalf("without a program: %q", got)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := jobCommand(hook, "/bin/sh").Args; got[0] != "/bin/sh" {
+		t.Fatalf("a file that cannot be run was used: %q", got)
+	}
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := jobCommand(hook, "/bin/sh", "-c", "a b"); got.Path != hook || strings.Join(got.Args[1:], "|") != "/bin/sh|-c|a b" {
+		t.Fatalf("with a program: %q %q", got.Path, got.Args)
+	}
+}
