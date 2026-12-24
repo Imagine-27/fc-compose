@@ -231,10 +231,14 @@ func TestRunCIActionsJob(t *testing.T) {
 		return b, g
 	}
 	for result, want := range map[string]int{
-		"\nFC_EXEC_EXIT code=0\n":                         0,
-		"\nFC_EXEC_EXIT code=1\n":                         1,
-		"\nFC_EXEC_EXIT code=130\n":                       130,
-		"Firecracker exiting successfully. exit_code=0\n": 125, // the guest vanished without a result
+		"\nFC_EXEC_EXIT code=0\n":   0,
+		"\nFC_EXEC_EXIT code=1\n":   1,
+		"\nFC_EXEC_EXIT code=130\n": 130,
+		"\nFC_EXEC_EXIT c[    1.224791] reboot: Restarting system\node=0\n[    1.225505] reboot: machine restart\nFirecracker exiting successfully. exit_code=0\n": 0, // as seen
+		"\nFC_EXEC_EXIT code=1[    1.224791] reboot: Restarting system\r\n\r\n":                                                                                    1,
+		"\nFC_EXEC_EXIT code=1[    1.224791] a\r\n[    1.224799] b\r\n3[    1.224800] c\r\n0\r\n":                                                                  130,
+		"\nFC_EXEC_EXIT c[    1.224791] reboot: Restarting system\nFirecracker exiting successfully.\n":                                                            125, // the rest was lost
+		"Firecracker exiting successfully. exit_code=0\n":                                                                                                          125, // the guest vanished without a result
 	} {
 		b, g := backend(result)
 		var out bytes.Buffer
@@ -275,7 +279,7 @@ func TestRunCIActionsJob(t *testing.T) {
 	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 13, "o/r", golden, work, token, specs, nil); code != 124 || err == nil || !strings.Contains(err.Error(), "console") {
 		t.Fatalf("console flood: code=%d err=%v", code, err)
 	}
-	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 11,"o/r", golden, work, " ", specs, nil); code != 2 || err == nil {
+	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 11, "o/r", golden, work, " ", specs, nil); code != 2 || err == nil {
 		t.Fatalf("no JIT config: code=%d err=%v", code, err)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -765,6 +766,9 @@ func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, j
 	}, exitCode, nil
 }
 
+// kernelStamp is how a kernel message on the console starts.
+var kernelStamp = regexp.MustCompile(`\[ *\d+\.\d{6}\] `)
+
 // consoleReader follows the runner microVM's console log and picks out how the job ended.
 type consoleReader struct {
 	path       string
@@ -772,6 +776,7 @@ type consoleReader struct {
 	f          *os.File
 	size       int64
 	line       []byte // the unfinished last line
+	head       string // the start of a line that a kernel message cut in two
 	jobStarted bool   // GitHub's runner said it was given a job
 }
 
@@ -799,12 +804,20 @@ func (c *consoleReader) read() int {
 	code := -1
 	c.line = append(c.line, chunk...)
 	for code < 0 {
-		nl := bytes.IndexAny(c.line, "\r\n")
+		nl := bytes.IndexByte(c.line, '\n')
 		if nl < 0 {
 			break
 		}
 		line := string(c.line[:nl])
 		c.line = c.line[nl+1:]
+		// The kernel shares the console with the guest and can write into the middle of a line. Its
+		// message ends at the line break; the rest of the guest's line follows.
+		if at := kernelStamp.FindStringIndex(line); at != nil {
+			c.head += line[:at[0]]
+			c.head = c.head[max(0, len(c.head)-1024):]
+			continue
+		}
+		line, c.head = c.head+line, ""
 		if _, tail, ok := strings.Cut(line, "FC_EXEC_EXIT code="); ok {
 			if n, err := strconv.Atoi(strings.TrimSpace(tail)); err == nil && n >= 0 {
 				code = n
