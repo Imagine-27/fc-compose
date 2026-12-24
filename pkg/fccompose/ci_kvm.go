@@ -93,6 +93,8 @@ type KVMFirecrackerSlotBackend struct {
 	MemMiB         int64
 	ScratchSizeMiB int64
 	ExportDir      string
+	// CacheDrivePath is attached read-write to the runner as a third drive (guest: /run/cache).
+	CacheDrivePath string
 	Runner         HostCommandRunner
 	Prober         HealthProber
 	ReadyTimeout   time.Duration
@@ -363,7 +365,7 @@ func (b *KVMFirecrackerSlotBackend) waitSlotNodeReady(ctx context.Context, n CIS
 				Name: n.Name,
 				Port: n.Port,
 			}
-			if n.Name == "postgres" {
+			if n.Name == "postgres" || n.HealthScheme == "tcp" {
 				spec.HealthURL = fmt.Sprintf("tcp://%s:%d", n.GuestIP, n.Port)
 			} else {
 				spec.HealthURL = fmt.Sprintf("http://%s:%d/health", n.GuestIP, n.Port)
@@ -435,6 +437,8 @@ type CISmokeReport struct {
 	Proof        GuestJITExecutionProof `json:"guest_jit_proof"`
 	FleetRepos   int                    `json:"fleet_repos_configured"`
 	TornDown     bool                   `json:"torn_down_cleanly"`
+	// SiblingReady is each named sibling's guest uptime, in ms, when its port first accepted.
+	SiblingReady map[string]SiblingTiming `json:"sibling_ready,omitempty"`
 }
 
 // RunCISmokeE2E boots a full 6-microVM CI job slot, proves virtio-vsock JIT delivery + sibling mesh, and tears down.
@@ -480,18 +484,25 @@ func RunCISmokeE2E(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot
 // RunCIExec boots a repo's Alpine 3.21 Firecracker microVM topology on /dev/kvm (e.g. inside GitHub's ubuntu-24.04 cloud runner),
 // streams execCmd over virtio-vsock port 10443, tails live guest console output, tears down in reverse-DAG order, and returns the guest exit code.
 func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, workspaceDir, execCmd string, out io.Writer) (CISmokeReport, int, error) {
+	return RunCIExecTopology(ctx, backend, slot, jobID, repo, goldenDir, workDir, workspaceDir, execCmd, resolveExecTopology(repo, goldenDir), out)
+}
+
+// RunCIExecTopology is RunCIExec with the microVM topology chosen by the caller (see
+// NamedSiblingTopology). backend.CacheDrivePath, when set, is attached to the runner.
+func RunCIExecTopology(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, workspaceDir, execCmd string, specs []ServiceSpec, out io.Writer) (CISmokeReport, int, error) {
 	if strings.TrimSpace(execCmd) == "" {
 		return CISmokeReport{}, 2, errors.New("fccompose: execCmd is required for RunCIExec")
 	}
 	labels := LabelsForRepo(repo)
-	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, resolveExecTopology(repo, goldenDir))
+	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, specs)
 	if err != nil {
 		return CISmokeReport{}, 1, err
 	}
 	var runnerNode CISlotNode
-	for _, n := range plan.Nodes {
+	for i, n := range plan.Nodes {
 		if n.IsRunner {
-			runnerNode = n
+			plan.Nodes[i].CacheDrivePath = strings.TrimSpace(backend.CacheDrivePath)
+			runnerNode = plan.Nodes[i]
 			break
 		}
 	}
@@ -539,8 +550,16 @@ func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jo
 	}
 	bootDur := time.Since(t0).Round(time.Millisecond)
 	proof, _ := backend.LastProof(slot)
+	readyMS := SiblingReadyMillis(plan)
+	if out != nil {
+		for _, n := range plan.Nodes {
+			if tm, ok := readyMS[n.Name]; ok {
+				_, _ = fmt.Fprintf(out, "FC_SIBLING_READY name=%s addr=%s:%d guest_uptime_ms=%d service_start_ms=%d\n", n.Name, n.GuestIP, n.Port, tm.UptimeMS, tm.ServiceStartMS())
+			}
+		}
+	}
 
-	runnerLog := filepath.Join(filepath.Dir(runnerNode.VMConfigPath), fmt.Sprintf("%s.log", runnerNode.Name))
+	runnerLog := nodeLogPath(runnerNode)
 	var offset int
 	exitCode := -1
 	poll := backend.PollInterval
@@ -584,6 +603,7 @@ func RunCIExec(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jo
 		Proof:        proof,
 		FleetRepos:   len(DefaultCodeRepoFleet()),
 		TornDown:     true,
+		SiblingReady: readyMS,
 	}, exitCode, nil
 }
 

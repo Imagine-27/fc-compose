@@ -92,6 +92,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciCmd := fs.String("cmd", "", "Shell command to execute inside ephemeral Alpine Firecracker microVM via virtio-vsock for ci-exec")
 	ciExportDir := fs.String("export-dir", "", "Optional host directory to harvest /scratch/export from ephemeral ext4 before teardown")
 	ciScratchMiB := fs.Int64("scratch-mib", 4096, "Ephemeral scratch ext4 disk size in MiB for ci-exec (>= 512)")
+	ciSiblings := fs.String("siblings", "", "Sibling microVMs to boot beside the runner for ci-exec: name:port[:mem_mib[:id]],... (image <name>.ext4, id N at 172.16.<slot>.<10+N>, TCP readiness)")
+	ciRunnerImage := fs.String("runner-image", "", "Golden rootfs base name for the ci-exec runner (<name>.ext4 in -golden-dir; default gh-runner)")
+	ciCacheDrive := fs.String("cache-drive", "", "Host block device or file attached read-write to the ci-exec runner as a dependency cache (guest: /run/cache)")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -291,8 +294,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 				kvmBackend.ReadyTimeout = 180 * time.Second
 				kvmBackend.ExportDir = *ciExportDir
 				kvmBackend.ScratchSizeMiB = *ciScratchMiB
+				kvmBackend.CacheDrivePath = *ciCacheDrive
 				var exitCode int
-				res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
+				if *ciSiblings == "" && *ciRunnerImage == "" {
+					res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
+				} else {
+					var sibs, specs []fccompose.ServiceSpec
+					if sibs, err = fccompose.ParseSiblings(*ciSiblings); err == nil {
+						specs, err = fccompose.NamedSiblingTopology(sibs, *ciRunnerImage)
+					}
+					if err == nil {
+						res, exitCode, err = fccompose.RunCIExecTopology(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, specs, stdout)
+					}
+				}
 				if err == nil && !*asJSON {
 					return exitCode
 				}

@@ -148,3 +148,23 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("expected ci-daemon without webhook secret to exit 1, got %d", code)
 	}
 }
+
+func TestCIExecNamedSiblingFlags(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	// A malformed sibling list and a bad runner image name are refused before anything boots.
+	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-siblings", "postgres16", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected a malformed -siblings to exit 1, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "name:port") {
+		t.Fatalf("expected the sibling format in the error, got %q", errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-runner-image", "../x", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected a bad -runner-image to exit 1, got %d", code)
+	}
+	// A well-formed request reaches the engine and fails only because no golden image exists here.
+	errBuf.Reset()
+	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-golden-dir", t.TempDir(), "-build-dir", t.TempDir(), "-siblings", "postgres16:5432,valkey8:6379", "-runner-image", "toolchain-go", "-cache-drive", "/dev/null", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected missing golden images to exit 1, got %d (%s)", code, errBuf.String())
+	}
+}
