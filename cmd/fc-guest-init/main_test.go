@@ -171,3 +171,40 @@ func TestNamedSiblingsImageServiceAndUptime(t *testing.T) {
 		t.Fatal("a start hook whose port never opens is still handled")
 	}
 }
+
+func TestActionsRunnerDriveAndJobResult(t *testing.T) {
+	for in, want := range map[string]string{
+		"console=ttyS0 fc.runner=vdc fc.slot=1": "/dev/vdc",
+		"fc.runner=vdd":                         "/dev/vdd",
+		"fc.slot=1":                             "",
+		"fc.runner=vda":                         "", // the root and scratch drives are never the runner
+		"fc.runner=vdb":                         "",
+		"fc.runner=../x":                        "",
+	} {
+		if got := runnerDevice(in); got != want {
+			t.Errorf("runnerDevice(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	empty, full := t.TempDir(), t.TempDir()
+	if got := actionsRunnerDir(empty); got != "" {
+		t.Errorf("no runner: got %q", got)
+	}
+	_ = os.MkdirAll(filepath.Join(full, "bin"), 0o755)
+	_ = os.WriteFile(filepath.Join(full, "bin", "Runner.Listener"), nil, 0o755)
+	if got := actionsRunnerDir(empty, full); got != full {
+		t.Errorf("actionsRunnerDir = %q, want %q", got, full)
+	}
+
+	for runner, want := range map[int]int{
+		100: 0, 101: 0, 104: 0, // succeeded, succeeded with issues, skipped
+		102: 1, 105: 1, // failed, abandoned
+		103: 130, // canceled
+		0:   1,   // the runner ended without running the job
+		1:   1, 3: 3, 106: 106,
+	} {
+		if got := jobExitCode(runner); got != want {
+			t.Errorf("jobExitCode(%d) = %d, want %d", runner, got, want)
+		}
+	}
+}

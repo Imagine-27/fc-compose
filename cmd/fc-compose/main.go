@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Imagine-27/fc-compose/pkg/fccompose"
@@ -62,8 +64,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	kernelDir := fs.String("kernel-dir", def.KernelDir, "Directory containing Firecracker ARM64 Image / amd64 PVH ELF")
 	buildDir := fs.String("build-dir", def.BuildDir, "Build/state output directory")
 	arch := fs.String("arch", string(def.Arch), "Target architecture: arm64 or amd64")
-	vcpu := fs.Int64("vcpu", def.VCPU, "MicroVM vCPU count (1..8)")
-	memMiB := fs.Int64("mem-mib", def.MemMiB, "MicroVM RAM in MiB (128..4096)")
+	vcpu := fs.Int64("vcpu", def.VCPU, "MicroVM vCPU count (1..16)")
+	memMiB := fs.Int64("mem-mib", def.MemMiB, "MicroVM RAM in MiB (128..16384)")
 	pgMode := fs.String("pg-mode", def.PostgresDataMode, "Postgres volume mode: persistent or ephemeral")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON")
 
@@ -96,6 +98,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciRunnerImage := fs.String("runner-image", "", "Golden rootfs base name for the ci-exec runner (<name>.ext4 in -golden-dir; default gh-runner)")
 	ciJailerBin := fs.String("jailer-bin", "", "Path to Firecracker's jailer; when set, ci-exec and ci-smoke run every microVM in a chroot as -jail-uid with cgroup limits, and refuse the job if that is not in force")
 	ciJailUID := fs.Int64("jail-uid", 0, "Unprivileged UID and GID for this slot's jailed microVMs (1000 or higher; give each slot its own)")
+	ciActionsRunner := fs.String("actions-runner", "", "Base name of the GitHub Actions runner drive (<name>.ext4 in -golden-dir), mounted read-only at /run/actions-runner. Without -cmd, run one GitHub job whose single-use JIT config is read from standard input")
+	ciDenyTCP := fs.String("deny-tcp", "", "Comma-separated TCP destination ports the ci-exec microVMs may not connect to outside their slot")
+	ciTimeout := fs.Duration("timeout", 0, "Stop the ci-exec job and tear the slot down after this long, e.g. 6h (0 = no limit)")
+	ciJobWait := fs.Duration("job-wait", 0, "With -actions-runner: stop when GitHub has given the runner no job after this long (0 = wait)")
 	ciCacheDrive := fs.String("cache-drive", "", "Host block device or file attached read-write to the ci-exec runner as a dependency cache (guest: /run/cache)")
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -299,16 +305,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 				kvmBackend.ScratchSizeMiB = *ciScratchMiB
 				kvmBackend.CacheDrivePath = *ciCacheDrive
 				kvmBackend.Jail = fccompose.SlotJail{JailerBin: *ciJailerBin, UID: *ciJailUID}
+				kvmBackend.JobWait = *ciJobWait
+				kvmBackend.DenyTCPPorts, err =fccompose.ParsePorts(*ciDenyTCP)
+				// A signal or the time limit ends the job and still tears the slot down.
+				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+				defer stop()
+				if *ciTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, *ciTimeout)
+					defer cancel()
+				}
 				var exitCode int
-				if *ciSiblings == "" && *ciRunnerImage == "" {
-					res, exitCode, err = fccompose.RunCIExec(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
+				if err != nil {
+					// an invalid -deny-tcp is reported below
+				} else if *ciSiblings == "" && *ciRunnerImage == "" && *ciActionsRunner == "" {
+					res, exitCode, err = fccompose.RunCIExec(ctx, kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, stdout)
 				} else {
 					var sibs, specs []fccompose.ServiceSpec
 					if sibs, err = fccompose.ParseSiblings(*ciSiblings); err == nil {
 						specs, err = fccompose.NamedSiblingTopology(sibs, *ciRunnerImage)
 					}
-					if err == nil {
-						res, exitCode, err = fccompose.RunCIExecTopology(context.Background(), kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, specs, stdout)
+					var jit string
+					if err == nil && *ciActionsRunner != "" {
+						kvmBackend.RunnerDrivePath, jit, err = actionsJob(golden, *ciActionsRunner, *ciCmd, stdin)
+					}
+					if err == nil && *ciActionsRunner != "" && *ciCmd == "" {
+						res, exitCode, err = fccompose.RunCIActionsJob(ctx, kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, jit, specs, stdout)
+					} else if err == nil {
+						res, exitCode, err = fccompose.RunCIExecTopology(ctx, kvmBackend, *ciSlot, *ciJobID, *ciRepo, golden, *buildDir, *ciWorkspace, *ciCmd, specs, stdout)
 					}
 				}
 				if err == nil && !*asJSON {
@@ -364,6 +388,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	raw, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(stdout, string(raw))
 	return 0
+}
+
+// stdin is where ci-exec -actions-runner reads the JIT config: never from an argument or a file,
+// which other processes on the host could read.
+var stdin io.Reader = os.Stdin
+
+// actionsJob resolves the runner drive and reads the JIT config for one GitHub Actions job.
+func actionsJob(goldenDir, name, cmd string, in io.Reader) (drive, jitConfig string, err error) {
+	if name != filepath.Base(name) {
+		return "", "", fmt.Errorf("fccompose: invalid runner drive name %q", name)
+	}
+	drive = filepath.Join(goldenDir, name+".ext4")
+	if _, err := os.Stat(drive); err != nil {
+		return "", "", fmt.Errorf("fccompose: runner drive: %w", err)
+	}
+	if cmd != "" {
+		return drive, "", nil // the drive is attached and the command runs instead of a job
+	}
+	raw, err := io.ReadAll(io.LimitReader(in, 1<<20))
+	if err != nil {
+		return "", "", fmt.Errorf("fccompose: read the JIT config: %w", err)
+	}
+	return drive, strings.TrimSpace(string(raw)), nil
 }
 
 func splitCSV(s string) []string {

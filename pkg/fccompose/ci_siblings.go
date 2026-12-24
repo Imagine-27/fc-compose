@@ -12,6 +12,22 @@ import (
 // ids 0..7, which map to guest addresses 172.16.<slot>.10 through .17.
 const MaxNamedSiblings = 8
 
+// ParsePorts reads a comma-separated list of TCP ports. An empty string is an empty list.
+func ParsePorts(csv string) ([]int, error) {
+	var out []int
+	for _, f := range strings.Split(csv, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		p, err := strconv.Atoi(f)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("fccompose: invalid TCP port %q", f)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 var imageNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // ParseSiblings reads a comma-separated list of sibling microVMs the caller wants beside the

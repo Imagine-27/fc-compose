@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func makeFakeKernels(t *testing.T) string {
@@ -176,5 +178,40 @@ func TestCIExecNamedSiblingFlags(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{"ci-exec", "-kernel-path", "/bin/sh", "-golden-dir", t.TempDir(), "-build-dir", t.TempDir(), "-siblings", "postgres16:5432,valkey8:6379", "-runner-image", "toolchain-go", "-cache-drive", "/dev/null", "-cmd", "echo ok"}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected missing golden images to exit 1, got %d (%s)", code, errBuf.String())
+	}
+}
+
+func TestActionsJobInput(t *testing.T) {
+	golden := t.TempDir()
+	if err := os.WriteFile(filepath.Join(golden, "actions-runner.ext4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drive, jit, err := actionsJob(golden, "actions-runner", "", strings.NewReader(" TOKEN\n"))
+	if err != nil || jit != "TOKEN" || filepath.Base(drive) != "actions-runner.ext4" {
+		t.Fatalf("actionsJob = %q %q %v", drive, jit, err)
+	}
+	if d, jit, err := actionsJob(golden, "actions-runner", "true", strings.NewReader("TOKEN")); err != nil || jit != "" || d != drive {
+		t.Fatalf("with -cmd only the drive is used: %q %q %v", d, jit, err)
+	}
+	for _, name := range []string{"../actions-runner", "missing"} {
+		if _, _, err := actionsJob(golden, name, "", strings.NewReader("TOKEN")); err == nil {
+			t.Errorf("name=%q must be refused", name)
+		}
+	}
+	if _, _, err := actionsJob(golden, "actions-runner", "", iotest.ErrReader(io.ErrUnexpectedEOF)); err == nil {
+		t.Error("an unreadable JIT config must be refused")
+	}
+
+	old := stdin
+	defer func() { stdin = old }()
+	stdin = strings.NewReader("")
+	var out, errBuf bytes.Buffer
+	base := []string{"ci-exec", "-kernel-path", "/bin/sh", "-golden-dir", golden, "-build-dir", t.TempDir(), "-timeout", "5s"}
+	if code := run(append(base, "-actions-runner", "actions-runner"), &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "JIT config") {
+		t.Fatalf("an empty JIT config must be refused: code=%d %s", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run(append(base, "-cmd", "true", "-deny-tcp", "70000"), &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "invalid TCP port") {
+		t.Fatalf("an invalid port must be refused: code=%d %s", code, errBuf.String())
 	}
 }

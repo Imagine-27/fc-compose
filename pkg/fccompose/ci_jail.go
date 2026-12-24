@@ -376,8 +376,9 @@ func (r slotRule) args(op string) []string {
 // A guest may reach its siblings and the internet. It may not reach another slot, any
 // link-local address (169.254.0.0/16 holds the EC2 instance metadata, container credential and
 // time services), any service on the host, or anything over IPv6. A jailed VMM process has no
-// reason to open a socket, so all traffic from its user ID is dropped.
-func slotFirewall(plan CISlotPlan, jail SlotJail) []slotRule {
+// reason to open a socket, so all traffic from its user ID is dropped. denyTCP lists further
+// destination ports the caller does not allow a guest to connect to.
+func slotFirewall(plan CISlotPlan, jail SlotJail, denyTCP ...int) []slotRule {
 	br := plan.BridgeName
 	v4 := func(chain string, spec ...string) slotRule {
 		return slotRule{bin: "iptables", op: "-I", chain: chain, spec: spec}
@@ -397,6 +398,17 @@ func slotFirewall(plan CISlotPlan, jail SlotJail) []slotRule {
 		v4("INPUT", "-i", br, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"),
 		v6("FORWARD", "-i", br, "-j", "DROP"),
 		v6("INPUT", "-i", br, "-j", "DROP"),
+	}
+	// Out of the slot only: siblings on the bridge may use any port. iptables takes at most 15
+	// ports in one multiport rule.
+	for len(denyTCP) > 0 {
+		n := min(len(denyTCP), 15)
+		ports := make([]string, n)
+		for i, p := range denyTCP[:n] {
+			ports[i] = strconv.Itoa(p)
+		}
+		denyTCP = denyTCP[n:]
+		rules = append(rules, v4("FORWARD", "-i", br, "!", "-o", br, "-p", "tcp", "-m", "multiport", "--dports", strings.Join(ports, ","), "-j", "DROP"))
 	}
 	if jail.Enabled() {
 		uid := strconv.FormatInt(jail.UID, 10)

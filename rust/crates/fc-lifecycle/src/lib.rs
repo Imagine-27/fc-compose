@@ -5,7 +5,7 @@
 #![allow(dead_code, unused_parens, non_snake_case, clippy::needless_return)]
 
 pub fn vm_config_valid(vcpu: i64, mem_mib: i64, guest_cid: i64) -> bool {
-    return (((((vcpu >= 1_i64) && (vcpu <= 8_i64)) && (mem_mib >= 128_i64)) && (mem_mib <= 4096_i64)) && (guest_cid >= 3_i64));
+    return (((((vcpu >= 1_i64) && (vcpu <= 16_i64)) && (mem_mib >= 128_i64)) && (mem_mib <= 16384_i64)) && (guest_cid >= 3_i64));
 }
 
 pub fn kernel_header_valid(arch_code: i64, has_arm64_magic: bool, has_xen_pvh: bool) -> bool {
@@ -52,7 +52,7 @@ mod kani_proofs {
         let mem_mib: i64 = kani::any();
         let guest_cid: i64 = kani::any();
         let ok = vm_config_valid(vcpu, mem_mib, guest_cid);
-        kani::assert(((ok) == ((((((vcpu >= 1) && (vcpu <= 8)) && (mem_mib >= 128)) && (mem_mib <= 4096)) && (guest_cid >= 3)))), "gospel ensures: ok <-> (vcpu >= 1 && vcpu <= 8 && mem_mib >= 128 && mem_mib <= 4096 && guest_cid >= 3)");
+        kani::assert(((ok) == ((((((vcpu >= 1) && (vcpu <= 16)) && (mem_mib >= 128)) && (mem_mib <= 16384)) && (guest_cid >= 3)))), "gospel ensures: ok <-> (vcpu >= 1 && vcpu <= 16 && mem_mib >= 128 && mem_mib <= 16384 && guest_cid >= 3)");
     }
 
     #[kani::proof]

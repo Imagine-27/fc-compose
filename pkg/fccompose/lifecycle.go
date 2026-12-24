@@ -2,9 +2,9 @@
 // scale-to-zero AWS Graviton Spot CI runner safety invariants.
 package fccompose
 
-// Validate microVM resource bounds (vCPU 1..8, RAM 128..4096 MiB, vsock guest CID >= 3).
+// Validate microVM resource bounds (vCPU 1..16, RAM 128..16384 MiB, vsock guest CID >= 3).
 func VmConfigValid(vcpu int64, memMib int64, guestCid int64) bool {
-	return vcpu >= 1 && vcpu <= 8 && memMib >= 128 && memMib <= 4096 && guestCid >= 3
+	return vcpu >= 1 && vcpu <= 16 && memMib >= 128 && memMib <= 16384 && guestCid >= 3
 }
 
 // Validate Firecracker kernel image header:
