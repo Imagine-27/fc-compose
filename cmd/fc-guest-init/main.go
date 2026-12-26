@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Imagine-27/fc-compose/pkg/guestwire"
@@ -498,6 +499,37 @@ const (
 )
 
 // jobCommand is the command that starts a job: argv itself, or the image's program given argv.
+// stopIn is how long the runner may still run when it starts: the limit counts from the start of
+// the guest's kernel. 0 is no limit; a limit that has passed leaves a moment.
+func stopIn(afterSec, uptimeMS int64) time.Duration {
+	if afterSec <= 0 {
+		return 0
+	}
+	return max(time.Duration(afterSec)*time.Second-time.Duration(uptimeMS)*time.Millisecond, time.Second)
+}
+
+// runUntil runs the command in a process group of its own. After the given time, when not 0, it
+// interrupts that group, as Ctrl-C does at a terminal, and says so. GitHub's runner then cancels
+// the job, tells GitHub, and ends.
+func runUntil(cmd *exec.Cmd, after time.Duration) (stopped bool, err error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if after <= 0 {
+		return false, <-done
+	}
+	select {
+	case err := <-done:
+		return false, err
+	case <-time.After(after):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+		return true, <-done
+	}
+}
+
 func jobCommand(hook string, argv ...string) *exec.Cmd {
 	if info, err := os.Stat(hook); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
 		argv = append([]string{hook}, argv...)
@@ -603,7 +635,11 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerP
 	cmd.Env = append(cmd.Env, namedSiblingEnv(cfg.Named)...)
 	cmd.Env = append(cmd.Env, cacheEnv(cacheMountDir)...)
 	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
-	err := cmd.Run()
+	rawUptime, _ := os.ReadFile("/proc/uptime")
+	stopped, err := runUntil(cmd, stopIn(payload.StopAfterSec, guestUptimeMillis(string(rawUptime))))
+	if stopped {
+		fmt.Printf("FC_RUNNER_STOPPED_AT_LIMIT slot=%d job=%d after_sec=%d\n", cfg.Slot, payload.JobID, payload.StopAfterSec)
+	}
 	code := 126 // the runner could not be started
 	if cmd.ProcessState != nil {
 		code = jobExitCode(cmd.ProcessState.ExitCode())

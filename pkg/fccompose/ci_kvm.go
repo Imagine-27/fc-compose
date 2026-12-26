@@ -640,6 +640,20 @@ func RunCIActionsJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, sl
 	return runSlotJob(ctx, backend, slot, jobID, repo, goldenDir, workDir, "", "", strings.TrimSpace(jitConfig), specs, out)
 }
 
+// stopGrace is how long before the host's own limit the guest interrupts the runner, so that
+// the runner has time to end the job at GitHub.
+const stopGrace = time.Minute
+
+// stopAfterSec is the guest's limit for a job whose host stops at ctx's deadline: 0 without a
+// deadline, or with one too near for the runner to be interrupted in time.
+func stopAfterSec(ctx context.Context, now time.Time) int64 {
+	deadline, ok := ctx.Deadline()
+	if left := deadline.Sub(now) - stopGrace; ok && left >= time.Second {
+		return int64(left / time.Second)
+	}
+	return 0
+}
+
 func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, jobID int64, repo, goldenDir, workDir, workspaceDir, execCmd, jitConfig string, specs []ServiceSpec, out io.Writer) (CISmokeReport, int, error) {
 	labels := LabelsForRepo(repo)
 	plan, err := BuildCISlotPlan(slot, jobID, 1, repo, labels, goldenDir, workDir, specs)
@@ -696,6 +710,7 @@ func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, j
 	}
 	if jitConfig != "" {
 		payload.EncodedJITConfig = jitConfig
+		payload.StopAfterSec = stopAfterSec(ctx, time.Now())
 	}
 	// This function waits for the job and tears the slot down itself.
 	if err := backend.bootSlot(ctx, plan, payload); err != nil {
