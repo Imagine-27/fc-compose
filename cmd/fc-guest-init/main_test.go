@@ -221,6 +221,15 @@ func TestRunnerIsInterruptedAtItsLimit(t *testing.T) {
 			t.Errorf("stopIn(%d, %d) = %s, want %s", c.afterSec, c.uptimeMS, got, c.want)
 		}
 	}
+	// A job stopped at its limit ends with the host's own code for that, whatever the runner said.
+	for _, runner := range []int{0, 100, 102, 103, 1} {
+		if got := endCode(true, runner); got != stoppedAtLimit {
+			t.Errorf("endCode(true, %d) = %d, want %d", runner, got, stoppedAtLimit)
+		}
+		if got := endCode(false, runner); got != jobExitCode(runner) {
+			t.Errorf("endCode(false, %d) = %d, want %d", runner, got, jobExitCode(runner))
+		}
+	}
 	// A child of the command gets the interrupt too, and says so before the command ends.
 	said := filepath.Join(t.TempDir(), "said")
 	long := exec.Command("/bin/sh", "-c", "trap 'echo interrupted > "+said+"; exit 3' INT; sleep 30 & wait")

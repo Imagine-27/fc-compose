@@ -120,6 +120,19 @@ func actionsRunnerDir(dirs ...string) string {
 // 4 skipped, 5 abandoned (actions/runner TaskResultUtil). Any other code, 0 included, means the
 // runner ended without running the job, which is never a pass.
 func jobExitCode(runnerCode int) int {
+	return endCode(false, runnerCode)
+}
+
+// stoppedAtLimit is the job's exit code when the guest interrupted the runner at the host's limit.
+// The host ends a job with the same code when it has to stop the microVM itself.
+const stoppedAtLimit = 124
+
+// endCode is the job's exit code: stoppedAtLimit when the runner was interrupted at the limit,
+// whatever it then said about the job, and otherwise what the runner's own code means.
+func endCode(stopped bool, runnerCode int) int {
+	if stopped {
+		return stoppedAtLimit
+	}
 	switch runnerCode {
 	case 100, 101, 104:
 		return 0
@@ -642,7 +655,7 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerP
 	}
 	code := 126 // the runner could not be started
 	if cmd.ProcessState != nil {
-		code = jobExitCode(cmd.ProcessState.ExitCode())
+		code = endCode(stopped, cmd.ProcessState.ExitCode())
 	}
 	if code == 0 || code == 130 {
 		err = nil
