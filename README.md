@@ -1,3 +1,5 @@
+[![GitProof: Cryptographically Sealed](https://gitproof.legendrail.com/badge.svg)](https://gitproof.legendrail.com)
+
 # fc-compose
 
 **Zero-YAML Multi-MicroVM Compose & Ephemeral Graviton Spot CI Engine for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, 24 AWS Kani Formal Proofs.**
