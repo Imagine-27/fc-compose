@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +12,15 @@ import (
 	"testing"
 	"testing/iotest"
 )
+
+func TestFailureCode(t *testing.T) {
+	if got := failureCode(errors.New("no such image")); got != 1 {
+		t.Errorf("a plain failure exits with %d, want 1", got)
+	}
+	if got := failureCode(fmt.Errorf("slot 1: %w", context.DeadlineExceeded)); got != 124 {
+		t.Errorf("a job that ran out of time exits with %d, want 124", got)
+	}
+}
 
 func makeFakeKernels(t *testing.T) string {
 	t.Helper()

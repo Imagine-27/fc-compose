@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -206,6 +207,47 @@ func TestActionsRunnerDriveAndJobResult(t *testing.T) {
 		if got := jobExitCode(runner); got != want {
 			t.Errorf("jobExitCode(%d) = %d, want %d", runner, got, want)
 		}
+	}
+}
+
+// The guest interrupts the runner's whole process group at the limit, as Ctrl-C does, and a
+// runner that ends by itself is left alone. The limit counts from the start of the kernel.
+func TestRunnerIsInterruptedAtItsLimit(t *testing.T) {
+	for _, c := range []struct {
+		afterSec, uptimeMS int64
+		want               time.Duration
+	}{{0, 5000, 0}, {-1, 0, 0}, {60, 5000, 55 * time.Second}, {60, 60000, time.Second}, {60, 90000, time.Second}} {
+		if got := stopIn(c.afterSec, c.uptimeMS); got != c.want {
+			t.Errorf("stopIn(%d, %d) = %s, want %s", c.afterSec, c.uptimeMS, got, c.want)
+		}
+	}
+	// A job stopped at its limit ends with the host's own code for that, whatever the runner said.
+	for _, runner := range []int{0, 100, 102, 103, 1} {
+		if got := endCode(true, runner); got != stoppedAtLimit {
+			t.Errorf("endCode(true, %d) = %d, want %d", runner, got, stoppedAtLimit)
+		}
+		if got := endCode(false, runner); got != jobExitCode(runner) {
+			t.Errorf("endCode(false, %d) = %d, want %d", runner, got, jobExitCode(runner))
+		}
+	}
+	// A child of the command gets the interrupt too, and says so before the command ends.
+	said := filepath.Join(t.TempDir(), "said")
+	long := exec.Command("/bin/sh", "-c", "trap 'echo interrupted > "+said+"; exit 3' INT; sleep 30 & wait")
+	began := time.Now()
+	stopped, err := runUntil(long, 300*time.Millisecond)
+	if !stopped || err == nil || long.ProcessState.ExitCode() != 3 || time.Since(began) > 10*time.Second {
+		t.Errorf("stopped=%v err=%v code=%d after %s", stopped, err, long.ProcessState.ExitCode(), time.Since(began))
+	}
+	if raw, _ := os.ReadFile(said); strings.TrimSpace(string(raw)) != "interrupted" {
+		t.Errorf("the command was not interrupted: %q", raw)
+	}
+	for _, after := range []time.Duration{0, time.Minute} {
+		if stopped, err := runUntil(exec.Command("/bin/sh", "-c", "exit 0"), after); stopped || err != nil {
+			t.Errorf("a command that ends by itself, limit %s: stopped=%v err=%v", after, stopped, err)
+		}
+	}
+	if stopped, err := runUntil(exec.Command("/nowhere/runner"), time.Minute); stopped || err == nil {
+		t.Errorf("a runner that is not there: stopped=%v err=%v", stopped, err)
 	}
 }
 

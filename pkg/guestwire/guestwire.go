@@ -13,6 +13,10 @@ type JITRunnerPayload struct {
 	EncodedJITConfig string   `json:"encoded_jit_config"`
 	ExecCommand      string   `json:"exec_command,omitempty"`
 	Ephemeral        bool     `json:"ephemeral"`
+	// StopAfterSec, when not 0, is how long after the guest's kernel started the guest interrupts
+	// the runner, as Ctrl-C does. The runner then ends the job at GitHub itself; a microVM that the
+	// host stops from outside leaves GitHub waiting for a runner that is gone.
+	StopAfterSec int64 `json:"stop_after_sec,omitempty"`
 }
 
 // GuestJITExecutionProof is returned in RAM over virtio-vsock port 10443 by the ephemeral gh-runner microVM (#2, #3).

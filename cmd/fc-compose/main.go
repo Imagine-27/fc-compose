@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -373,7 +374,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "fc-compose %s: %v\n", sub, err)
-		return 1
+		return failureCode(err)
 	}
 	if !*asJSON {
 		if st, ok := res.(fccompose.RuntimeState); ok {
@@ -388,6 +389,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	raw, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(stdout, string(raw))
 	return 0
+}
+
+// failureCode is the exit code for a command that failed: 124 when it ran out of its time limit,
+// as a guest does that stops its own job at the limit, and 1 otherwise.
+func failureCode(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 124
+	}
+	return 1
 }
 
 // stdin is where ci-exec -actions-runner reads the JIT config: never from an argument or a file,

@@ -28,6 +28,7 @@ Boots the built-in topology under `/dev/kvm` on every pull request, once without
 
 ## History
 
+- 2026-12-26: a minute before `-timeout` the guest interrupts GitHub's runner, so GitHub hears at once that the job is over; either way the exit code is 124.
 - 2026-12-23: `-actions-runner`, `-timeout`, `-job-wait`, `-deny-tcp`; microVMs up to 16 vCPUs and 16 GiB (`#9`).
 - 2026-12-23: `-jailer-bin` and `-jail-uid`, with the jailed boot and the escape test.
 - 2026-12-23: first version, with `ci-exec -siblings`, `-runner-image` and `-cache-drive`.
