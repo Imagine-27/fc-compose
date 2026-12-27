@@ -107,7 +107,24 @@ func syncGuestDisks() {
 	syscall.Sync()
 }
 
+// tcsbrk with the argument 1 is tcdrain: it returns when everything written to a terminal has left it.
+const tcsbrk = 0x5409
+
+// drainConsole waits until what was written to f has left the terminal. A file that is no
+// terminal gives an error and waits for nothing.
+func drainConsole(f *os.File) error {
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), tcsbrk, 1); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// poweroffGuest ends the guest. Its last line on the console says how the work ended, and the host
+// reads it there; on a fast host the restart came in the middle of that line and the host saw no
+// ending at all. So the console is emptied first.
 func poweroffGuest() {
+	_ = drainConsole(os.Stdout)
+	_ = drainConsole(os.Stderr)
 	syscall.Sync()
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)
 }
