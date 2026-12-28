@@ -19,6 +19,11 @@ const (
 	jailParentCgroup = "fc-slots"
 	// jailMemOverheadMiB is what a VMM may use beyond its guest's memory (page cache is reclaimed).
 	jailMemOverheadMiB = 256
+	// jailMemBurstMiB is how far past that a VMM may go before the host ends it. Between the two
+	// the kernel slows it and takes its page cache back. Without the gap a build that filled its
+	// memory while the host's disk was slow had pages that could not be written out in time, and
+	// its microVM was ended instead of slowed (#23).
+	jailMemBurstMiB = 512
 	// jailMaxPids bounds threads per VMM: one VMM thread, its workers and one thread per vCPU.
 	jailMaxPids = 128
 	// maxUnixSocketPath is the longest host path a vsock socket may have (sun_path is 108 bytes).
@@ -219,7 +224,8 @@ func (j SlotJail) prepare(slot int64, n CISlotNode, fcBin string) (jailedNode, e
 		"--id", out.id, "--exec-file", fcBin, "--uid", uid, "--gid", uid,
 		"--chroot-base-dir", base, "--new-pid-ns",
 		"--cgroup-version", "2", "--parent-cgroup", jailParentCgroup,
-		"--cgroup", fmt.Sprintf("memory.max=%d", (cfg.MachineConfig.MemSizeMiB+jailMemOverheadMiB)<<20),
+		"--cgroup", fmt.Sprintf("memory.high=%d", (cfg.MachineConfig.MemSizeMiB+jailMemOverheadMiB)<<20),
+		"--cgroup", fmt.Sprintf("memory.max=%d", (cfg.MachineConfig.MemSizeMiB+jailMemOverheadMiB+jailMemBurstMiB)<<20),
 		"--cgroup", fmt.Sprintf("pids.max=%d", jailMaxPids),
 		// One CPU more than the guest has, for the VMM's own I/O threads.
 		"--cgroup", fmt.Sprintf("cpu.max=%d 100000", (cfg.MachineConfig.VCPUCount+1)*100000),
