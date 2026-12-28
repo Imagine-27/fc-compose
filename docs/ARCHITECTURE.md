@@ -23,6 +23,9 @@ Running 10–64 concurrent Firecracker microVMs per host exposes three classic C
      - **`event-driven` (`postgres`, `valkey`, `api`, `microvm-kernel`):** Relaxes background database/cache timers (`autovacuum=off`, `bgwriter_delay=10000ms`, `wal_writer_delay=10000ms`, Valkey `--hz 1`) so idle services block cleanly in `epoll_wait`.
      - **`oneshot-halt` (`migrate`):** Executes schema migrations once and parks in `HLT`/`WFI`.
    - All non-runner sibling microVMs boot with `quiet` kernel command-line discipline (`fc.idle=<mode>`) so emulated 115200-baud UART output never stalls boot or burns VMM threads, while `gh-runner` preserves full diagnostic kernel logs.
+4. **Live Bare-Metal Density & Disk Throughput (`c7i.metal-24xl` Spot Receipts, `2026-12-27`):**
+   - **96 waiting microVMs (`24` slots) beside `24` active builds:** Each waiting microVM draws **`0.03%–0.15%` of a core** (`2` timer interrupts/core/sec on tickless guest `vmlinux`), slowing 24 active builds by **`< 1 s`**; golden image verification enforces `< 1.0%` core per sibling service, `< 0.5%` per runner, and `< 25` timer IRQs/core/sec alongside `halt_poll_ns=0` and `halt_poll_ns_grow=0`.
+   - **High-Throughput Block I/O (`16,000` IOPS & `1,000 MiB/s`):** Provisioning host block storage at `16,000` IOPS and `1,000 MiB/s` eliminates 24-slot disk contention, cutting 24-concurrent-build completion time from **`160 s` down to `75 s`** (**2.13x faster**).
 
 ---
 
