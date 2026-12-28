@@ -2,13 +2,13 @@
 
 One number per lane. A number from one lane says nothing about another.
 
-## Unit lane — `go test -cover ./...`, the Go half of `make test` (measured 2026-12-23)
+## Unit lane — `go test -cover ./...`, the Go half of `make test` (measured 2026-12-27)
 
 | Package | Statements | Source |
 |---|---|---|
-| `cmd/fc-compose` | 93.7% | measured, `go test -cover` |
-| `cmd/fc-guest-init` | 43.1% | measured, `go test -cover` |
-| `pkg/fccompose` | 90.9% | measured, `go test -cover` |
+| `cmd/fc-compose` | 94.2% | measured, `go test -count=1 -race -cover ./...` |
+| `cmd/fc-guest-init` | 45.1% | measured, `go test -count=1 -race -cover ./...` |
+| `pkg/fccompose` | 91.0% | measured, `go test -count=1 -race -cover ./...` |
 
 ## Boot lane — Firecracker CI E2E workflow
 
@@ -28,6 +28,7 @@ Boots the built-in topology under `/dev/kvm` on every pull request, once without
 
 ## History
 
+- 2026-12-27: `v0.5.0` zero-spin KVM `halt_poll_ns=0` + local `.ext4` drive staging (`#19`), full `Firecracker MicroVM Service-to-Endpoint Map` + static-pattern `make fc-*-tail` targets (`#20`), zero-spin sibling service profiles & launchers (`#21`), `CLOUDS.md` + `docs/ARCHITECTURE.md`.
 - 2026-12-26: a minute before `-timeout` the guest interrupts GitHub's runner, so GitHub hears at once that the job is over; either way the exit code is 124.
 - 2026-12-23: `-actions-runner`, `-timeout`, `-job-wait`, `-deny-tcp`; microVMs up to 16 vCPUs and 16 GiB (`#9`).
 - 2026-12-23: `-jailer-bin` and `-jail-uid`, with the jailed boot and the escape test.

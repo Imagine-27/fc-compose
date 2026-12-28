@@ -6,11 +6,183 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // MaxNamedSiblings is how many caller-named sibling microVMs one CI slot can carry: service
 // ids 0..7, which map to guest addresses 172.16.<slot>.10 through .17.
 const MaxNamedSiblings = 8
+
+// Zero-spin sibling guest idle modes (#21): every idle sibling microVM must park in KVM HLT/WFI
+// without periodic block-mining timers or sub-50ms polling loops.
+const (
+	IdleModeOnTxAutomine     = "on-tx-automine"
+	IdleModeWakeableLongPoll = "wakeable-long-poll"
+	IdleModeEventDriven      = "event-driven"
+	IdleModeOneShotHalt      = "oneshot-halt"
+
+	// MinZeroSpinPollFloor is the minimum allowed non-zero idle poll sleep for any sibling service (#21).
+	MinZeroSpinPollFloor = 50 * time.Millisecond
+)
+
+// SiblingServiceProfile codifies the zero-spin idle discipline and startup defaults for a sibling microVM (#21).
+type SiblingServiceProfile struct {
+	Name               string   `json:"name"`
+	DefaultPort        int64    `json:"default_port"`
+	IdleMode           string   `json:"idle_mode"`
+	ZeroPeriodicTimers bool     `json:"zero_periodic_timers"`
+	QuietKernelLog     bool     `json:"quiet_kernel_log"`
+	LongPollWaitSecs   int      `json:"long_poll_wait_secs,omitempty"`
+	MinPollFloorMillis int      `json:"min_poll_floor_ms"`
+	RecommendedArgs    []string `json:"recommended_args,omitempty"`
+	ForbiddenSpinFlags []string `json:"forbidden_spin_flags,omitempty"`
+	Env                []string `json:"env,omitempty"`
+}
+
+// DefaultSiblingProfile returns the zero-spin idle configuration for built-in and caller-named sibling services (#21).
+func DefaultSiblingProfile(name string) SiblingServiceProfile {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case norm == "chain-node" || norm == "anvil" || strings.HasPrefix(norm, "anvil-") || strings.HasPrefix(norm, "evm") || strings.HasPrefix(norm, "reth") || strings.HasPrefix(norm, "geth"):
+		return SiblingServiceProfile{
+			Name:               norm,
+			DefaultPort:        8545,
+			IdleMode:           IdleModeOnTxAutomine,
+			ZeroPeriodicTimers: true,
+			QuietKernelLog:     true,
+			MinPollFloorMillis: 0,
+			RecommendedArgs:    []string{"--host", "0.0.0.0", "--port", "8545", "--silent"},
+			ForbiddenSpinFlags: []string{"--block-time", "-b", "--blockTime", "--dev.period"},
+			Env: []string{
+				"FC_IDLE_MODE=" + IdleModeOnTxAutomine,
+				"FC_CHAIN_AUTOMINE=on-tx",
+				"FC_CHAIN_BLOCK_TIME=0",
+			},
+		}
+	case norm == "sqs" || norm == "queue" || norm == "worker" || norm == "pubsub" || norm == "mq" || strings.Contains(norm, "queue") || strings.Contains(norm, "sqs"):
+		return SiblingServiceProfile{
+			Name:               norm,
+			DefaultPort:        9324,
+			IdleMode:           IdleModeWakeableLongPoll,
+			ZeroPeriodicTimers: true,
+			QuietKernelLog:     true,
+			LongPollWaitSecs:   20,
+			MinPollFloorMillis: 250,
+			RecommendedArgs:    []string{"--wait-time-seconds", "20", "--idle-poll-ms", "250"},
+			ForbiddenSpinFlags: []string{"--busy-poll", "--spin-poll"},
+			Env: []string{
+				"FC_IDLE_MODE=" + IdleModeWakeableLongPoll,
+				"FC_QUEUE_LONG_POLL_SECS=20",
+				"FC_MIN_POLL_MS=250",
+			},
+		}
+	case norm == "migrate":
+		return SiblingServiceProfile{
+			Name:               norm,
+			DefaultPort:        0,
+			IdleMode:           IdleModeOneShotHalt,
+			ZeroPeriodicTimers: true,
+			QuietKernelLog:     true,
+			MinPollFloorMillis: 0,
+			Env:                []string{"FC_IDLE_MODE=" + IdleModeOneShotHalt},
+		}
+	default:
+		port := int64(0)
+		if strings.HasPrefix(norm, "postgres") {
+			port = 55432
+		} else if strings.HasPrefix(norm, "valkey") || strings.HasPrefix(norm, "redis") {
+			port = 6379
+		}
+		return SiblingServiceProfile{
+			Name:               norm,
+			DefaultPort:        port,
+			IdleMode:           IdleModeEventDriven,
+			ZeroPeriodicTimers: true,
+			QuietKernelLog:     norm != "gh-runner",
+			MinPollFloorMillis: 250,
+			ForbiddenSpinFlags: []string{"--busy-poll", "--spin-poll"},
+			Env: []string{
+				"FC_IDLE_MODE=" + IdleModeEventDriven,
+				"FC_MIN_POLL_MS=250",
+			},
+		}
+	}
+}
+
+// ValidateZeroSpinSiblingArgs rejects periodic block-mining timers (--block-time) and sub-50ms busy-poll loops (#21).
+func ValidateZeroSpinSiblingArgs(serviceName string, args []string, pollInterval time.Duration) error {
+	if pollInterval > 0 && pollInterval < MinZeroSpinPollFloor {
+		return fmt.Errorf("fccompose: sibling %s poll interval %s violates >= %s zero-spin floor", serviceName, pollInterval, MinZeroSpinPollFloor)
+	}
+	prof := DefaultSiblingProfile(serviceName)
+	for i := 0; i < len(args); i++ {
+		tok := strings.TrimSpace(args[i])
+		if tok == "" {
+			continue
+		}
+		flagName, flagVal, hasEq := strings.Cut(tok, "=")
+		for _, forbidden := range prof.ForbiddenSpinFlags {
+			if flagName == forbidden {
+				// --dev.period=0 explicitly disables periodic mining in geth; any periodic block timer is refused.
+				if flagName == "--dev.period" {
+					val := flagVal
+					if !hasEq && i+1 < len(args) {
+						val = strings.TrimSpace(args[i+1])
+					}
+					if val == "0" {
+						continue
+					}
+				}
+				return fmt.Errorf("fccompose: sibling %s argument %q violates zero-spin %s policy (periodic timers forbidden)", serviceName, tok, prof.IdleMode)
+			}
+		}
+	}
+	return nil
+}
+
+// RenderZeroSpinServiceScript generates an /etc/fc-service/start POSIX shell launcher enforcing zero-spin idle behavior (#21).
+func RenderZeroSpinServiceScript(serviceName string, port int64) (string, error) {
+	norm := strings.TrimSpace(serviceName)
+	if !imageNameRe.MatchString(norm) || norm == "gh-runner" {
+		return "", fmt.Errorf("fccompose: invalid sibling service name %q", serviceName)
+	}
+	prof := DefaultSiblingProfile(norm)
+	if port == 0 {
+		port = prof.DefaultPort
+	}
+	if port != 0 && !PortValid(port) {
+		return "", fmt.Errorf("fccompose: invalid port %d for sibling %s", port, norm)
+	}
+
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\nset -eu\n")
+	fmt.Fprintf(&b, "# Zero-spin sibling launcher for %s (mode=%s, #21)\n", norm, prof.IdleMode)
+	for _, kv := range prof.Env {
+		fmt.Fprintf(&b, "export %s\n", kv)
+	}
+	fmt.Fprintf(&b, "PORT=\"${FC_PORT:-%d}\"\n", port)
+
+	switch prof.IdleMode {
+	case IdleModeOnTxAutomine:
+		// Anvil / EVM dev node: mine strictly on incoming transactions (never pass --block-time / -b).
+		b.WriteString("exec anvil --host 0.0.0.0 --port \"$PORT\" --silent --no-rate-limit\n")
+	case IdleModeWakeableLongPoll:
+		// Queue / SQS emulator: wakeable epoll/condvar long-polling (WaitTimeSeconds=20, zero sub-50ms spin).
+		b.WriteString("exec fc-queue-emulator --listen \"0.0.0.0:$PORT\" --wait-time-seconds 20 --min-poll-ms 250\n")
+	default:
+		switch {
+		case strings.HasPrefix(norm, "postgres"):
+			// Ephemeral test Postgres: relax bgwriter/wal_writer timers and disable autovacuum spin when idle.
+			b.WriteString("exec postgres -D /scratch/pgdata -p \"$PORT\" -c listen_addresses='*' -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c autovacuum=off -c bgwriter_delay=10000ms -c wal_writer_delay=10000ms\n")
+		case strings.HasPrefix(norm, "valkey") || strings.HasPrefix(norm, "redis"):
+			// Valkey / Redis: clamp server cron hz=1 (1 wakeup/sec instead of 10..100 Hz) and disable RDB timers.
+			b.WriteString("exec valkey-server --bind 0.0.0.0 --port \"$PORT\" --hz 1 --dynamic-hz no --save \"\" --appendonly no\n")
+		default:
+			fmt.Fprintf(&b, "exec /usr/local/bin/%s --listen \"0.0.0.0:$PORT\"\n", norm)
+		}
+	}
+	return b.String(), nil
+}
 
 // ParsePorts reads a comma-separated list of TCP ports. An empty string is an empty list.
 func ParsePorts(csv string) ([]int, error) {
@@ -95,6 +267,7 @@ func ParseSiblings(csv string) ([]ServiceSpec, error) {
 			HealthURL: "tcp://",
 			Image:     name,
 			MemMiB:    mem,
+			IdleMode:  DefaultSiblingProfile(name).IdleMode,
 		})
 	}
 	return out, nil

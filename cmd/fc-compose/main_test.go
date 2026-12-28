@@ -60,7 +60,11 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("prepare failed (%d): %s", code, errBuf.String())
 	}
 	out.Reset()
-	if code := run([]string{"status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "http://127.0.0.1:8080/") {
+	if code := run([]string{"status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 ||
+		!strings.Contains(out.String(), "http://127.0.0.1:8080/") ||
+		!strings.Contains(out.String(), "Firecracker MicroVM Service-to-Endpoint Map:") ||
+		!strings.Contains(out.String(), "make fc-postgres-tail") ||
+		!strings.Contains(out.String(), "Tail Service   : make fc-<svc>-tail") {
 		t.Fatalf("status failed (%d): %s", code, out.String())
 	}
 	out.Reset()
@@ -76,7 +80,11 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("logs failed (%d)", code)
 	}
 	out.Reset()
-	if code := run([]string{"cluster-status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Multi-MicroVM Cluster") {
+	if code := run([]string{"cluster-status", "-kernel-dir", kdir, "-build-dir", bdir}, &out, &errBuf); code != 0 ||
+		!strings.Contains(out.String(), "Multi-MicroVM Cluster") ||
+		!strings.Contains(out.String(), "Firecracker MicroVM Service-to-Endpoint Map:") ||
+		!strings.Contains(out.String(), "172.16.0.10:8443") ||
+		!strings.Contains(out.String(), "make fc-api-tail") {
 		t.Fatalf("cluster-status failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
 	out.Reset()

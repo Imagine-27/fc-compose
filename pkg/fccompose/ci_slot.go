@@ -70,6 +70,8 @@ type CISlotNode struct {
 	PID              int    `json:"pid,omitempty"`
 	// HealthScheme "tcp" means ready when the port accepts a connection.
 	HealthScheme string `json:"health_scheme,omitempty"`
+	// IdleMode records the zero-spin guest idle policy enforced for this sibling microVM (#21).
+	IdleMode string `json:"idle_mode,omitempty"`
 	// MemMiB overrides the role default guest memory when > 0.
 	MemMiB int64 `json:"mem_mib,omitempty"`
 	// CacheDrivePath, on the runner only, is a host block device or file attached read-write as
@@ -109,11 +111,11 @@ func SingleVMRunnerTopology() []ServiceSpec {
 // CITopology returns the multi-microVM CI job service DAG: sibling test services + Layer-4 ephemeral gh-runner (#3).
 func CITopology() []ServiceSpec {
 	base := []ServiceSpec{
-		{ID: 0, Name: "microvm-kernel", Layer: ServiceLayer(0), Port: 8443, URL: "http://127.0.0.1:8443/", DependsOn: nil},
-		{ID: 1, Name: "postgres", Layer: ServiceLayer(1), Port: 55432, URL: "postgres://postgres@127.0.0.1:55432/app?sslmode=disable", DependsOn: []string{"microvm-kernel"}},
-		{ID: 2, Name: "chain-node", Layer: ServiceLayer(2), Port: 8545, URL: "http://127.0.0.1:8545/", DependsOn: []string{"microvm-kernel"}},
-		{ID: 3, Name: "migrate", Layer: ServiceLayer(3), Port: 0, URL: "(one-shot SQL migrations)", DependsOn: []string{"postgres"}},
-		{ID: 4, Name: "api", Layer: ServiceLayer(4), Port: 3937, URL: "http://127.0.0.1:3937/", DependsOn: []string{"migrate"}},
+		{ID: 0, Name: "microvm-kernel", Layer: ServiceLayer(0), Port: 8443, URL: "http://127.0.0.1:8443/", DependsOn: nil, IdleMode: DefaultSiblingProfile("microvm-kernel").IdleMode},
+		{ID: 1, Name: "postgres", Layer: ServiceLayer(1), Port: 55432, URL: "postgres://postgres@127.0.0.1:55432/app?sslmode=disable", DependsOn: []string{"microvm-kernel"}, IdleMode: DefaultSiblingProfile("postgres").IdleMode},
+		{ID: 2, Name: "chain-node", Layer: ServiceLayer(2), Port: 8545, URL: "http://127.0.0.1:8545/", DependsOn: []string{"microvm-kernel"}, IdleMode: DefaultSiblingProfile("chain-node").IdleMode},
+		{ID: 3, Name: "migrate", Layer: ServiceLayer(3), Port: 0, URL: "(one-shot SQL migrations)", DependsOn: []string{"postgres"}, IdleMode: DefaultSiblingProfile("migrate").IdleMode},
+		{ID: 4, Name: "api", Layer: ServiceLayer(4), Port: 3937, URL: "http://127.0.0.1:3937/", DependsOn: []string{"migrate"}, IdleMode: DefaultSiblingProfile("api").IdleMode},
 		{ID: ServiceIDGHRunner, Name: "gh-runner", Layer: ServiceLayer(ServiceIDGHRunner), Port: 0, URL: "(ephemeral --jitconfig GitHub Actions runner)", DependsOn: []string{"api"}},
 	}
 	return base
@@ -180,6 +182,10 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 		if strings.HasPrefix(s.HealthURL, "tcp://") {
 			scheme = "tcp"
 		}
+		idleMode := s.IdleMode
+		if !isRunner && idleMode == "" {
+			idleMode = DefaultSiblingProfile(s.Name).IdleMode
+		}
 		nodes = append(nodes, CISlotNode{
 			ServiceID:        s.ID,
 			Name:             s.Name,
@@ -195,6 +201,7 @@ func BuildCISlotPlan(slot int64, jobID int64, runID int64, repo string, labels [
 			ScratchDrivePath: filepath.Join(slotDir, fmt.Sprintf("%s-scratch.ext4", s.Name)),
 			VMConfigPath:     filepath.Join(slotDir, fmt.Sprintf("vm-%s.json", s.Name)),
 			HealthScheme:     scheme,
+			IdleMode:         idleMode,
 			MemMiB:           s.MemMiB,
 		})
 	}
@@ -368,11 +375,14 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 			"console=ttyS0 console=ttyAMA0 reboot=k panic=1 pci=off init=/sbin/fc-init fc.slot=%d fc.service=%s fc.ip=%s fc.gw=172.16.%d.1 fc.port=%d fc.cid=%d fc.siblings=%d",
 			plan.Slot, n.Name, n.GuestIP, plan.Slot, n.Port, n.GuestCID, siblingsCount,
 		)
-		if !n.IsRunner && n.HealthScheme == "tcp" {
-			// A named sibling is waited on by the runner, and writing the kernel's boot log to
-			// the emulated serial port is the slowest part of its start. Warnings, errors and
-			// everything the guest init prints are still written.
-			cfg.BootSource.BootArgs = "quiet " + cfg.BootSource.BootArgs
+		if !n.IsRunner {
+			// Every sibling microVM boots with quieted kernel serial output and explicit zero-spin
+			// idle policy so serial emulation and background timers never burn host vCPU (#21).
+			idleMode := n.IdleMode
+			if idleMode == "" {
+				idleMode = DefaultSiblingProfile(n.Name).IdleMode
+			}
+			cfg.BootSource.BootArgs = "quiet " + cfg.BootSource.BootArgs + " fc.idle=" + idleMode
 		}
 		if svc := siblingAddrs(plan); n.IsRunner && svc != "" {
 			cfg.BootSource.BootArgs += " fc.svc=" + svc

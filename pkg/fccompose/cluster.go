@@ -65,8 +65,10 @@ type ClusterNodeState struct {
 	Name         string      `json:"name"`
 	Layer        int64       `json:"layer"`
 	GuestCID     int64       `json:"guest_cid"`
+	GuestIP      string      `json:"guest_ip,omitempty"`
 	Port         int64       `json:"port"`
 	URL          string      `json:"url"`
+	TailTarget   string      `json:"tail_target,omitempty"`
 	PID          int         `json:"pid"`
 	State        State       `json:"state"`
 	StateName    string      `json:"state_name"`
@@ -79,13 +81,149 @@ type ClusterNodeState struct {
 
 // ClusterState persists the full multi-VM cluster topology state in build/firecracker/cluster-state.json.
 type ClusterState struct {
-	Arch           Arch               `json:"arch"`
-	Runtime        RuntimeMode        `json:"runtime"`
-	KernelPath     string             `json:"kernel_path"`
-	KernelSHA256   string             `json:"kernel_sha256"`
-	ZeroCloud      bool               `json:"zero_cloud"`
-	Nodes          []ClusterNodeState `json:"nodes"`
-	UpdatedAtRFC33 string             `json:"updated_at"`
+	Arch              Arch               `json:"arch"`
+	Runtime           RuntimeMode        `json:"runtime"`
+	KernelPath        string             `json:"kernel_path"`
+	KernelSHA256      string             `json:"kernel_sha256"`
+	ZeroCloud         bool               `json:"zero_cloud"`
+	KVMHaltPollZeroed bool               `json:"kvm_halt_poll_zeroed,omitempty"`
+	Nodes             []ClusterNodeState `json:"nodes"`
+	UpdatedAtRFC33    string             `json:"updated_at"`
+}
+
+// LocalGuestIP returns the deterministic guest IPv4 address for local cluster service ID (172.16.0.<10+id>).
+func LocalGuestIP(serviceID int64) string {
+	return fmt.Sprintf("172.16.0.%d", 10+serviceID)
+}
+
+// LocalGuestEndpoint formats the guest IP:port target (or role label for portless workers/migrations).
+func LocalGuestEndpoint(guestIP string, port int64) string {
+	if strings.TrimSpace(guestIP) == "" {
+		guestIP = "172.16.0.10"
+	}
+	if port > 0 {
+		return fmt.Sprintf("%s:%d", guestIP, port)
+	}
+	return guestIP + " (internal)"
+}
+
+// TailMakeTarget returns the Makefile log-tailing command for any microVM service (#20).
+func TailMakeTarget(serviceName string) string {
+	norm := strings.ToLower(strings.TrimSpace(serviceName))
+	switch norm {
+	case "microvm-kernel":
+		return "make fc-kernel-tail"
+	case "gh-runner":
+		return "make fc-runner-tail"
+	case "":
+		return "make fc-logs-tail"
+	default:
+		return fmt.Sprintf("make fc-%s-tail", norm)
+	}
+}
+
+// ServiceEndpointRow represents one formatted line in the Firecracker MicroVM Service-to-Endpoint Map (#20).
+type ServiceEndpointRow struct {
+	Layer         int64
+	Name          string
+	HostURL       string
+	GuestEndpoint string
+	GuestCID      int64
+	PID           int
+	StateName     string
+	Healthy       bool
+	TailCommand   string
+}
+
+// BuildRuntimeEndpointRows maps single-stack RuntimeState + DefaultTopology into a complete Service-to-Endpoint Map (#20).
+func BuildRuntimeEndpointRows(st RuntimeState) []ServiceEndpointRow {
+	running := st.State == StateRunning
+	stateName := st.StateName
+	if stateName == "" {
+		stateName = st.State.String()
+	}
+	specs := BootOrder(DefaultTopology())
+	rows := make([]ServiceEndpointRow, 0, len(specs))
+	for _, s := range specs {
+		guestIP := LocalGuestIP(s.ID)
+		rows = append(rows, ServiceEndpointRow{
+			Layer:         s.Layer,
+			Name:          s.Name,
+			HostURL:       s.URL,
+			GuestEndpoint: LocalGuestEndpoint(guestIP, s.Port),
+			GuestCID:      3 + s.ID,
+			PID:           st.PID,
+			StateName:     stateName,
+			Healthy:       running,
+			TailCommand:   TailMakeTarget(s.Name),
+		})
+	}
+	return rows
+}
+
+// BuildClusterEndpointRows maps ClusterState (or DefaultTopology preview when stopped/uninitialized) into ServiceEndpointRows (#20).
+func BuildClusterEndpointRows(st ClusterState) []ServiceEndpointRow {
+	if len(st.Nodes) == 0 {
+		specs := BootOrder(DefaultTopology())
+		rows := make([]ServiceEndpointRow, 0, len(specs))
+		for _, s := range specs {
+			guestIP := LocalGuestIP(s.ID)
+			rows = append(rows, ServiceEndpointRow{
+				Layer:         s.Layer,
+				Name:          s.Name,
+				HostURL:       s.URL,
+				GuestEndpoint: LocalGuestEndpoint(guestIP, s.Port),
+				GuestCID:      3 + s.ID,
+				StateName:     StateStopped.String(),
+				Healthy:       false,
+				TailCommand:   TailMakeTarget(s.Name),
+			})
+		}
+		return rows
+	}
+	rows := make([]ServiceEndpointRow, 0, len(st.Nodes))
+	for _, n := range st.Nodes {
+		guestIP := n.GuestIP
+		if guestIP == "" {
+			guestIP = LocalGuestIP(n.ID)
+		}
+		tailCmd := n.TailTarget
+		if tailCmd == "" {
+			tailCmd = TailMakeTarget(n.Name)
+		}
+		hostURL := n.URL
+		if hostURL == "" {
+			hostURL = "(internal)"
+		}
+		stateName := n.StateName
+		if stateName == "" {
+			stateName = n.State.String()
+		}
+		rows = append(rows, ServiceEndpointRow{
+			Layer:         n.Layer,
+			Name:          n.Name,
+			HostURL:       hostURL,
+			GuestEndpoint: LocalGuestEndpoint(guestIP, n.Port),
+			GuestCID:      n.GuestCID,
+			PID:           n.PID,
+			StateName:     stateName,
+			Healthy:       n.Healthy,
+			TailCommand:   tailCmd,
+		})
+	}
+	return rows
+}
+
+// FormatServiceEndpointMap renders the aligned Firecracker MicroVM Service-to-Endpoint Map (#20).
+func FormatServiceEndpointMap(rows []ServiceEndpointRow) string {
+	var b strings.Builder
+	b.WriteString("Firecracker MicroVM Service-to-Endpoint Map:\n")
+	for _, r := range rows {
+		fmt.Fprintf(&b, "  [L%d] %-15s  %-56s -> %-21s  cid=%-3d  state=%-8s  healthy=%-5v  %s\n",
+			r.Layer, r.Name, r.HostURL, r.GuestEndpoint, r.GuestCID, r.StateName, r.Healthy, r.TailCommand)
+	}
+	b.WriteString("Tail Service   : make fc-<svc>-tail  (all: make fc-all-tail | serial: make fc-logs-tail)\n")
+	return b.String()
 }
 
 // ClusterOrchestrator boots and tears down multiple Firecracker microVMs in verified topological DAG order.
@@ -131,13 +269,22 @@ func (c *ClusterOrchestrator) loadClusterState() (ClusterState, error) {
 	return st, nil
 }
 
-func (c *ClusterOrchestrator) writeNodeVMConfig(spec ServiceSpec, kernelPath string, guestCID int64, vsockPath string) (string, error) {
+func (c *ClusterOrchestrator) writeNodeVMConfig(spec ServiceSpec, kernelPath, rootfsPath string, guestCID int64, vsockPath string) (string, error) {
 	vmCfg := FirecrackerVMConfig{}
 	vmCfg.BootSource.KernelImagePath = kernelPath
+	idleMode := spec.IdleMode
+	if idleMode == "" {
+		idleMode = DefaultSiblingProfile(spec.Name).IdleMode
+	}
 	if c.Orch.Cfg.Arch == ArchARM64 {
-		vmCfg.BootSource.BootArgs = fmt.Sprintf("console=ttyAMA0 reboot=k panic=1 fc.service=%s", spec.Name)
+		vmCfg.BootSource.BootArgs = fmt.Sprintf("quiet console=ttyAMA0 reboot=k panic=1 fc.service=%s fc.idle=%s", spec.Name, idleMode)
 	} else {
-		vmCfg.BootSource.BootArgs = fmt.Sprintf("console=ttyS0 reboot=k panic=1 pci=off fc.service=%s", spec.Name)
+		vmCfg.BootSource.BootArgs = fmt.Sprintf("quiet console=ttyS0 reboot=k panic=1 pci=off fc.service=%s fc.idle=%s", spec.Name, idleMode)
+	}
+	if rootfsPath != "" {
+		vmCfg.Drives = []FirecrackerDrive{
+			{DriveID: "rootfs", PathOnHost: rootfsPath, IsRootDevice: true, IsReadOnly: true},
+		}
 	}
 	vmCfg.MachineConfig.VCPUCount = c.Orch.Cfg.VCPU
 	vmCfg.MachineConfig.MemSizeMiB = c.Orch.Cfg.MemMiB
@@ -196,6 +343,10 @@ func (c *ClusterOrchestrator) ClusterUp(ctx context.Context, specs []ServiceSpec
 	if err != nil {
 		return ClusterState{}, err
 	}
+	haltPollZeroed := false
+	if mode == RuntimeFirecrackerKVM || c.Orch.HaltPollPath != "" && c.Orch.HaltPollPath != KVMHaltPollParamPath {
+		haltPollZeroed, _ = ClampKVMHaltPoll(c.Orch.HaltPollPath)
+	}
 
 	ordered := BootOrder(specs)
 	started := make([]ClusterNodeState, 0, len(ordered))
@@ -225,7 +376,7 @@ func (c *ClusterOrchestrator) ClusterUp(ctx context.Context, specs []ServiceSpec
 
 		guestCID := c.Orch.Cfg.GuestCID + spec.ID
 		vsockPath := filepath.Join(os.TempDir(), fmt.Sprintf("fc-compose-%s-%s.vsock", spec.Name, c.Orch.Cfg.Arch))
-		vmCfgPath, err := c.writeNodeVMConfig(spec, manifest.Kernels[0].Path, guestCID, vsockPath)
+		vmCfgPath, err := c.writeNodeVMConfig(spec, manifest.Kernels[0].Path, manifest.RootfsPath, guestCID, vsockPath)
 		if err != nil {
 			rollback()
 			return ClusterState{}, err
@@ -248,8 +399,10 @@ func (c *ClusterOrchestrator) ClusterUp(ctx context.Context, specs []ServiceSpec
 			Name:         spec.Name,
 			Layer:        spec.Layer,
 			GuestCID:     guestCID,
+			GuestIP:      LocalGuestIP(spec.ID),
 			Port:         spec.Port,
 			URL:          spec.URL,
+			TailTarget:   TailMakeTarget(spec.Name),
 			PID:          pid,
 			State:        StateRunning,
 			StateName:    StateRunning.String(),
@@ -268,12 +421,13 @@ func (c *ClusterOrchestrator) ClusterUp(ctx context.Context, specs []ServiceSpec
 	}
 
 	st := ClusterState{
-		Arch:         c.Orch.Cfg.Arch,
-		Runtime:      mode,
-		KernelPath:   manifest.Kernels[0].Path,
-		KernelSHA256: manifest.Kernels[0].SHA256,
-		ZeroCloud:    true,
-		Nodes:        started,
+		Arch:              c.Orch.Cfg.Arch,
+		Runtime:           mode,
+		KernelPath:        manifest.Kernels[0].Path,
+		KernelSHA256:      manifest.Kernels[0].SHA256,
+		ZeroCloud:         true,
+		KVMHaltPollZeroed: haltPollZeroed,
+		Nodes:             started,
 	}
 	if err := c.saveClusterState(st); err != nil {
 		return ClusterState{}, err

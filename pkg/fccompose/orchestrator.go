@@ -49,10 +49,11 @@ type RuntimeState struct {
 	VMConfigPath   string      `json:"vm_config_path"`
 	LogPath        string      `json:"log_path"`
 	VsockPath      string      `json:"vsock_path"`
-	PostgresMode   string      `json:"postgres_data_mode"`
-	ZeroCloud      bool        `json:"zero_cloud"`
-	Endpoints      Endpoints   `json:"endpoints"`
-	StartedAtRFC33 string      `json:"started_at"`
+	PostgresMode      string      `json:"postgres_data_mode"`
+	ZeroCloud         bool        `json:"zero_cloud"`
+	KVMHaltPollZeroed bool        `json:"kvm_halt_poll_zeroed,omitempty"`
+	Endpoints         Endpoints   `json:"endpoints"`
+	StartedAtRFC33    string      `json:"started_at"`
 }
 
 // DefaultEndpoints returns the canonical local URLs for the Zero-YAML MicroVM Compose stack.
@@ -142,18 +143,20 @@ func (ExecRunner) KillProcess(pid int) error {
 
 // Orchestrator manages the local Firecracker / QEMU microVM lifecycle.
 type Orchestrator struct {
-	Cfg    Config
-	Runner CommandRunner
-	GoOS   string
-	KVM    func() bool
+	Cfg          Config
+	Runner       CommandRunner
+	GoOS         string
+	HaltPollPath string
+	KVM          func() bool
 }
 
 // NewOrchestrator creates an Orchestrator with real OS defaults.
 func NewOrchestrator(cfg Config) *Orchestrator {
 	return &Orchestrator{
-		Cfg:    cfg,
-		Runner: ExecRunner{},
-		GoOS:   runtime.GOOS,
+		Cfg:          cfg,
+		Runner:       ExecRunner{},
+		GoOS:         runtime.GOOS,
+		HaltPollPath: KVMHaltPollParamPath,
 		KVM: func() bool {
 			f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
 			if err != nil {
@@ -261,26 +264,31 @@ func (o *Orchestrator) Up() (RuntimeState, error) {
 	if err != nil {
 		return RuntimeState{}, err
 	}
+	haltPollZeroed := false
+	if mode == RuntimeFirecrackerKVM || o.HaltPollPath != "" && o.HaltPollPath != KVMHaltPollParamPath {
+		haltPollZeroed, _ = ClampKVMHaltPoll(o.HaltPollPath)
+	}
 	pid, err := o.Runner.StartDetached(bin, o.BuildLaunchArgs(mode, manifest), o.logPath(), []string{"FC_ZERO_CLOUD=1"})
 	if err != nil {
 		_ = o.saveState(RuntimeState{State: StateFailed, Arch: o.Cfg.Arch, Runtime: mode, LogPath: o.logPath(), ZeroCloud: true})
 		return RuntimeState{}, err
 	}
 	next := RuntimeState{
-		State:          StateRunning,
-		StateName:      StateRunning.String(),
-		Runtime:        mode,
-		Arch:           o.Cfg.Arch,
-		PID:            pid,
-		KernelPath:     manifest.Kernels[0].Path,
-		KernelSHA256:   manifest.Kernels[0].SHA256,
-		VMConfigPath:   manifest.VMConfigPath,
-		LogPath:        o.logPath(),
-		VsockPath:      manifest.VsockPath,
-		PostgresMode:   manifest.PostgresDataMode,
-		ZeroCloud:      true,
-		Endpoints:      DefaultEndpoints(o.logPath()),
-		StartedAtRFC33: time.Now().UTC().Format(time.RFC3339),
+		State:             StateRunning,
+		StateName:         StateRunning.String(),
+		Runtime:           mode,
+		Arch:              o.Cfg.Arch,
+		PID:               pid,
+		KernelPath:        manifest.Kernels[0].Path,
+		KernelSHA256:      manifest.Kernels[0].SHA256,
+		VMConfigPath:      manifest.VMConfigPath,
+		LogPath:           o.logPath(),
+		VsockPath:         manifest.VsockPath,
+		PostgresMode:      manifest.PostgresDataMode,
+		ZeroCloud:         true,
+		KVMHaltPollZeroed: haltPollZeroed,
+		Endpoints:         DefaultEndpoints(o.logPath()),
+		StartedAtRFC33:    time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := o.saveState(next); err != nil {
 		return RuntimeState{}, err

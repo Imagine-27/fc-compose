@@ -1,7 +1,12 @@
 ARCH ?= arm64
 KERNEL_DIR ?= $(HOME)/sgyal-os/build/firecracker
+BUILD_DIR ?= build/firecracker
+TAIL_FOLLOW ?= -f
 
-.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover ci-fleet ci-smoke kani
+FC_TAIL_SERVICES := kernel microvm-kernel postgres chain-node migrate api worker notary explorer web-app admin-console edge-gateway runner gh-runner postgres16 valkey8 anvil sqs queue
+FC_TAIL_TARGETS  := $(patsubst %,fc-%-tail,$(FC_TAIL_SERVICES))
+
+.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover ci-fleet ci-smoke kani fc-logs-tail fc-all-tail $(FC_TAIL_TARGETS)
 
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
@@ -61,3 +66,30 @@ cluster-down: ## Tear down multi-microVM cluster in exact reverse DAG order
 
 cluster-status: ## Show live multi-microVM cluster status across all layers
 	@go run ./cmd/fc-compose cluster-status -kernel-dir "$(KERNEL_DIR)" -arch "$(ARCH)"
+
+fc-logs-tail: ## Tail primary Firecracker microVM serial console log
+	@mkdir -p "$(BUILD_DIR)"
+	@touch "$(BUILD_DIR)/microvm-$(ARCH).log"
+	tail -n 100 $(TAIL_FOLLOW) "$(BUILD_DIR)/microvm-$(ARCH).log"
+
+fc-all-tail: ## Tail all active Firecracker microVM cluster & CI slot console logs
+	@mkdir -p "$(BUILD_DIR)"
+	@ls "$(BUILD_DIR)"/microvm-*.log 2>/dev/null | head -n 1 >/dev/null || touch "$(BUILD_DIR)/microvm-$(ARCH).log"
+	tail -n 100 $(TAIL_FOLLOW) "$(BUILD_DIR)"/microvm-*.log
+
+$(FC_TAIL_TARGETS): fc-%-tail: ## Tail console log for a specific microVM service (e.g. make fc-api-tail, make fc-postgres-tail)
+	@svc="$*"; \
+	case "$$svc" in \
+		kernel) svc="microvm-kernel" ;; \
+		runner) svc="gh-runner" ;; \
+	esac; \
+	slot_log=$$(ls -t "$(BUILD_DIR)"/ci-work/slot-*/"$$svc.log" "$(BUILD_DIR)"/slot-*/"$$svc.log" 2>/dev/null | head -n 1 || true); \
+	if [ -n "$$slot_log" ]; then \
+		tail -n 100 $(TAIL_FOLLOW) "$$slot_log"; \
+	elif [ -f "$(BUILD_DIR)/microvm-$$svc.log" ]; then \
+		tail -n 100 $(TAIL_FOLLOW) "$(BUILD_DIR)/microvm-$$svc.log"; \
+	else \
+		mkdir -p "$(BUILD_DIR)"; \
+		touch "$(BUILD_DIR)/microvm-$$svc.log"; \
+		tail -n 100 $(TAIL_FOLLOW) "$(BUILD_DIR)/microvm-$$svc.log"; \
+	fi

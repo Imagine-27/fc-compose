@@ -74,7 +74,7 @@ jobs:
           CGO_ENABLED=0 go test -c -o /tmp/fc-e2e/bin/fccompose.test ./pkg/fccompose
           sudo FC_JAIL_REAL=/tmp/fc-e2e/bin/jailer /tmp/fc-e2e/bin/fccompose.test -test.run '^TestJailEscapeReal$' -test.v
 
-      - name: Boot Slot #2 jailed (fcbr2 172.16.2.0/24 · jgrant27/goast) & Verify 12-Repo Fleet + Zero Leaked VMMs
+      - name: Boot Slot #2 jailed (fcbr2 172.16.2.0/24 · Imagine-27/compiler) & Verify 12-Repo Fleet + Zero Leaked VMMs
         run: |
           set -euo pipefail
           sudo /tmp/fc-e2e/bin/fc-compose ci-smoke \
@@ -82,7 +82,7 @@ jobs:
             -jailer-bin /tmp/fc-e2e/bin/jailer \
             -jail-uid 500002 \
             -job-id 42002 \
-            -repo jgrant27/goast \
+            -repo Imagine-27/compiler \
             -fc-bin /tmp/fc-e2e/bin/firecracker \
             -kernel-path /tmp/fc-e2e/kernel/vmlinux \
             -golden-dir /tmp/fc-e2e/golden \

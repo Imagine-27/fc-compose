@@ -386,6 +386,10 @@ func TestCIDaemonWebhookJITMinterAndUnixVsock(t *testing.T) {
 
 func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 	cfg := DefaultGravitonSpotStackConfig()
+	bootScript, berr := BuildGravitonBootScript(cfg)
+	if berr != nil || !strings.Contains(bootScript, "echo 0 > /sys/module/kvm/parameters/halt_poll_ns") {
+		t.Fatalf("BuildGravitonBootScript missing halt_poll_ns=0 clamp: err=%v\n%s", berr, bootScript)
+	}
 	raw, err := EmitGravitonSpotCloudFormation(cfg)
 	if err != nil {
 		t.Fatalf("EmitGravitonSpotCloudFormation: %v", err)
@@ -399,6 +403,8 @@ func TestGravitonSpotCloudFormationAndRepoCutover(t *testing.T) {
 		`"SecurityGroupIngress": []`,
 		`"HttpTokens": "required"`,
 		`"IdleComputeCostUSD"`,
+		`/sys/module/kvm/parameters/halt_poll_ns`,
+		`local NVMe/ext4 storage`,
 		PinnedFirecrackerARM64SHA256,
 		PinnedGuestKernelSHA256,
 	} {
@@ -748,7 +754,7 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 		t.Fatalf("unexpected smoke report: %+v", rep)
 	}
 	if got := LabelsForRepo("Imagine-27/ledger"); len(got) == 0 || got[len(got)-1] != "ledger-ci" {
-		t.Fatalf("unexpected LabelsForRepo(chi-reclaim): %v", got)
+		t.Fatalf("unexpected LabelsForRepo(Imagine-27/ledger): %v", got)
 	}
 	if got := LabelsForRepo("unknown/repo"); len(got) != 4 {
 		t.Fatalf("unexpected fallback LabelsForRepo: %v", got)
@@ -988,5 +994,141 @@ func TestKVMSlotBackendSmokeAndMultiRepoPoller(t *testing.T) {
 	kvm.ScratchSizeMiB = 0
 	if _, code, err := RunCIExec(cctx, kvm, 1, 56005, "Imagine-27/kernel", golden, work, "", "echo never", nil); err == nil || code == 0 {
 		t.Fatal("expected cancelled context in RunCIExec to fail")
+	}
+}
+
+func TestClampKVMHaltPollAndLocalExt4Staging(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. ClampKVMHaltPoll: missing path is a safe no-op; non-zero clamps to "0\n"; already "0" succeeds without write.
+	if clamped, err := ClampKVMHaltPoll(filepath.Join(tmp, "absent-halt-poll")); err != nil || clamped {
+		t.Fatalf("missing halt_poll_ns must return (false, nil), got (%v, %v)", clamped, err)
+	}
+	hpPath := filepath.Join(tmp, "halt_poll_ns")
+	if err := os.WriteFile(hpPath, []byte("200000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if clamped, err := ClampKVMHaltPoll(hpPath); err != nil || !clamped {
+		t.Fatalf("ClampKVMHaltPoll failed: clamped=%v err=%v", clamped, err)
+	}
+	rawHP, _ := os.ReadFile(hpPath)
+	if strings.TrimSpace(string(rawHP)) != "0" {
+		t.Fatalf("expected halt_poll_ns clamped to 0, got %q", string(rawHP))
+	}
+	// Already 0 on a read-only file succeeds without trying to write.
+	_ = os.Chmod(hpPath, 0o444)
+	if clamped, err := ClampKVMHaltPoll(hpPath); err != nil || !clamped {
+		t.Fatalf("already-zero halt_poll_ns should return (true, nil), got (%v, %v)", clamped, err)
+	}
+	// Non-zero on an unwritable file (when non-root) returns an error cleanly; directory path returns read error.
+	if os.Geteuid() != 0 {
+		roNonZero := filepath.Join(tmp, "ro_halt_poll_ns")
+		_ = os.WriteFile(roNonZero, []byte("200000\n"), 0o444)
+		if clamped, err := ClampKVMHaltPoll(roNonZero); err == nil || clamped {
+			t.Fatalf("expected unwritable non-zero halt_poll_ns error, got (%v, %v)", clamped, err)
+		}
+	}
+	if _, err := ClampKVMHaltPoll(tmp); err == nil {
+		t.Fatal("expected directory path to fail ClampKVMHaltPoll read")
+	}
+
+	// 2. MountFSTypeForPath & IsSharedOrNetworkFSType
+	sharedDir := filepath.Join(tmp, "virtiofs-share")
+	localStage := filepath.Join(tmp, "local-nvme")
+	_ = os.MkdirAll(sharedDir, 0o755)
+	procMounts := "/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n" +
+		"hostshare " + strings.ReplaceAll(sharedDir, " ", `\040`) + " virtiofs rw,relatime 0 0\n" +
+		"nas:/vol /mnt/nfs\\040share nfs4 ro 0 0\n"
+	if got := MountFSTypeForPath(filepath.Join(sharedDir, "gh-runner.ext4"), procMounts); got != "virtiofs" {
+		t.Fatalf("expected virtiofs mount detection, got %q", got)
+	}
+	if got := MountFSTypeForPath(filepath.Join(localStage, "gh-runner.ext4"), procMounts); got != "ext4" {
+		t.Fatalf("expected ext4 root fallback detection, got %q", got)
+	}
+	if got := MountFSTypeForPath("/mnt/nfs share/img.ext4", procMounts); got != "nfs4" {
+		t.Fatalf("expected octal-escaped nfs4 mount detection, got %q", got)
+	}
+	if MountFSTypeForPath("", procMounts) != "" || MountFSTypeForPath("/a", "") != "" {
+		t.Fatal("empty target or procMounts must return empty fsType")
+	}
+	for _, sharedFS := range []string{"virtiofs", "9p", "nfs", "nfs4", "cifs", "smb", "fuse", "fuse.sshfs"} {
+		if !IsSharedOrNetworkFSType(sharedFS) {
+			t.Fatalf("expected %s to be detected as shared/network fs", sharedFS)
+		}
+	}
+	for _, localFS := range []string{"ext4", "xfs", "btrfs", "tmpfs", "apfs", ""} {
+		if IsSharedOrNetworkFSType(localFS) {
+			t.Fatalf("expected %s to be treated as local fs", localFS)
+		}
+	}
+
+	// 3. ValidateReadOnlyExt4Drive & StageReadOnlyExt4Local
+	if _, err := ValidateReadOnlyExt4Drive(""); err == nil {
+		t.Fatal("empty drive path must fail")
+	}
+	if _, err := ValidateReadOnlyExt4Drive(filepath.Join(tmp, "bad.raw")); err == nil {
+		t.Fatal("non-.ext4 extension must fail")
+	}
+	emptyExt4 := filepath.Join(sharedDir, "empty.ext4")
+	_ = os.WriteFile(emptyExt4, nil, 0o644)
+	if _, _, err := StageReadOnlyExt4Local(emptyExt4, localStage, procMounts); err == nil {
+		t.Fatal("zero-byte .ext4 image must fail")
+	}
+
+	srcImg := filepath.Join(sharedDir, "gh-runner.ext4")
+	_ = os.WriteFile(srcImg, []byte("EXT4-GOLDEN-ROOTFS-PAYLOAD"), 0o644)
+
+	// Already on local ext4 -> returns original path unstaged
+	localDirect := filepath.Join(tmp, "direct.ext4")
+	_ = os.WriteFile(localDirect, []byte("EXT4-LOCAL"), 0o644)
+	if gotPath, staged, err := StageReadOnlyExt4Local(localDirect, localStage, procMounts); err != nil || staged || gotPath != localDirect {
+		t.Fatalf("local ext4 drive must not copy: path=%q staged=%v err=%v", gotPath, staged, err)
+	}
+
+	// Missing stageDir or stageDir itself on virtiofs must fail closed
+	if _, _, err := StageReadOnlyExt4Local(srcImg, "", procMounts); err == nil {
+		t.Fatal("missing stageDir for virtiofs source must fail")
+	}
+	if _, _, err := StageReadOnlyExt4Local(srcImg, filepath.Join(sharedDir, "nested-stage"), procMounts); err == nil {
+		t.Fatal("staging onto another virtiofs mount must fail")
+	}
+
+	// Stages cleanly onto local disk and reuses cached file on second call
+	staged1, didStage1, err := StageReadOnlyExt4Local(srcImg, localStage, procMounts)
+	if err != nil || !didStage1 || !strings.HasPrefix(staged1, localStage) {
+		t.Fatalf("StageReadOnlyExt4Local first call: path=%q staged=%v err=%v", staged1, didStage1, err)
+	}
+	staged2, didStage2, err := StageReadOnlyExt4Local(srcImg, localStage, procMounts)
+	if err != nil || !didStage2 || staged2 != staged1 {
+		t.Fatalf("StageReadOnlyExt4Local cached call: path=%q staged=%v err=%v", staged2, didStage2, err)
+	}
+
+	// 4. End-to-end KVMFirecrackerSlotBackend bootSlot stages virtiofs golden + runner drives and clamps halt_poll_ns=0
+	runnerImg := filepath.Join(sharedDir, "actions-runner.ext4")
+	_ = os.WriteFile(runnerImg, []byte("EXT4-ACTIONS-RUNNER"), 0o644)
+	hpSlot := filepath.Join(tmp, "slot_halt_poll_ns")
+	_ = os.WriteFile(hpSlot, []byte("200000\n"), 0o644)
+
+	kvm, err := NewKVMFirecrackerSlotBackend("firecracker", "/tmp/vmlinux", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kvm.Runner = &fakeHostCmdRunner{}
+	kvm.Prober = alwaysHealthyProber{}
+	kvm.ReadyTimeout = 2 * time.Second
+	kvm.PollInterval = 5 * time.Millisecond
+	kvm.ScratchSizeMiB = 1
+	kvm.HaltPollPath = hpSlot
+	kvm.LocalDriveStageDir = localStage
+	kvm.RunnerDrivePath = runnerImg
+	kvm.ProcMounts = func() string { return procMounts }
+
+	rep, code, err := RunCIExec(context.Background(), kvm, 2, 66001, "Imagine-27/compiler", sharedDir, filepath.Join(tmp, "slotwork"), "", "echo zero-spin", nil)
+	if err != nil || code != 0 || !rep.TornDown {
+		t.Fatalf("RunCIExec with virtiofs staging failed: code=%d err=%v rep=%+v", code, err, rep)
+	}
+	rawSlotHP, _ := os.ReadFile(hpSlot)
+	if strings.TrimSpace(string(rawSlotHP)) != "0" {
+		t.Fatalf("expected bootSlot to clamp halt_poll_ns=0, got %q", string(rawSlotHP))
 	}
 }

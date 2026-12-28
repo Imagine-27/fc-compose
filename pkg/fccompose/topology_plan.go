@@ -21,6 +21,8 @@ type ServiceSpec struct {
 	Image string `json:"image,omitempty"`
 	// MemMiB is the guest memory for this microVM; 0 keeps the engine default for its role.
 	MemMiB int64 `json:"mem_mib,omitempty"`
+	// IdleMode records the zero-spin guest idle discipline (on-tx-automine, wakeable-long-poll, event-driven, oneshot-halt).
+	IdleMode string `json:"idle_mode,omitempty"`
 }
 
 // DefaultTopology returns the canonical 11-service Zero-YAML MicroVM Compose DAG.
@@ -50,6 +52,7 @@ func DefaultTopology() []ServiceSpec {
 	}
 	for i := range specs {
 		specs[i].Layer = ServiceLayer(specs[i].ID)
+		specs[i].IdleMode = DefaultSiblingProfile(specs[i].Name).IdleMode
 		var deps []string
 		for _, other := range specs {
 			if DepRequired(specs[i].ID, other.ID) {

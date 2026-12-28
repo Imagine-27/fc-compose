@@ -111,9 +111,22 @@ exec >/var/log/fc-compose-ci.log 2>&1
 set -euo pipefail
 
 [ -c /dev/kvm ] || { echo "FATAL: /dev/kvm missing on %s"; shutdown -h now; exit 1; }
+# Clamp KVM halt_poll_ns=0 so idle microVMs enter true HLT/WFI sleep (34x idle CPU reduction, #19).
+if [ -w /sys/module/kvm/parameters/halt_poll_ns ]; then
+  echo 0 > /sys/module/kvm/parameters/halt_poll_ns
+fi
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
 mkdir -p /var/lib/fc-compose/{golden,work,bin}
+# Enforce local NVMe/ext4 backing for read-only golden .ext4 drives (never virtiofs/network mounts, #19).
+golden_fstype="$(df -PT /var/lib/fc-compose/golden | awk 'NR==2 {print $2}')"
+case "$golden_fstype" in
+  virtiofs|9p|nfs*|cifs|smb*|fuse*)
+    echo "FATAL: /var/lib/fc-compose/golden must reside on local NVMe/ext4 storage, got $golden_fstype"
+    shutdown -h now
+    exit 1
+    ;;
+esac
 cd /var/lib/fc-compose
 
 curl -fsSL --retry 3 -o fc.tgz %q

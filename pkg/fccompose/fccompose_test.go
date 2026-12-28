@@ -135,6 +135,35 @@ func TestManifestAndValidation(t *testing.T) {
 	if _, err := VerifyKernelImage(ArchARM64, filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("expected missing file error")
 	}
+
+	// PrepareManifest stages a virtiofs-hosted read-only .ext4 rootfs onto local host disk (#19)
+	vfsDir := filepath.Join(t.TempDir(), "vfs")
+	localDir := filepath.Join(t.TempDir(), "local-stage")
+	_ = os.MkdirAll(vfsDir, 0o755)
+	vfsRootfs := filepath.Join(vfsDir, "alpine.ext4")
+	_ = os.WriteFile(vfsRootfs, []byte("EXT4-ALPINE-ROOT"), 0o644)
+	cfgWithRootfs := Config{
+		KernelDir:          kdir,
+		BuildDir:           bdir,
+		RootfsPath:         vfsRootfs,
+		LocalDriveStageDir: localDir,
+		ProcMounts:         "/dev/nvme0n1 / ext4 rw 0 0\nhost " + vfsDir + " virtiofs rw 0 0\n",
+		Arch:               ArchARM64,
+		VCPU:               2,
+		MemMiB:             512,
+		GuestCID:           3,
+		VsockPath:          filepath.Join(bdir, "v.sock"),
+		PostgresDataMode:   "persistent",
+	}
+	mRoot, err := PrepareManifest(cfgWithRootfs)
+	if err != nil || !strings.HasPrefix(mRoot.RootfsPath, localDir) {
+		t.Fatalf("PrepareManifest local .ext4 staging failed: rootfs=%q err=%v", mRoot.RootfsPath, err)
+	}
+	cfgBadRootfs := cfgWithRootfs
+	cfgBadRootfs.RootfsPath = filepath.Join(vfsDir, "missing.ext4")
+	if _, err := PrepareManifest(cfgBadRootfs); err == nil {
+		t.Fatal("expected missing RootfsPath error in PrepareManifest")
+	}
 }
 
 func TestOrchestratorAndExecRunner(t *testing.T) {
@@ -171,9 +200,17 @@ func TestOrchestratorAndExecRunner(t *testing.T) {
 	if st, err := orch.Status(); err != nil || st.State != StateStopped {
 		t.Fatalf("dead PID reset failed: %+v err=%v", st, err)
 	}
-	orchLin := &Orchestrator{Cfg: cfg, Runner: &fakeRunner{paths: map[string]string{"firecracker": "/usr/bin/firecracker"}}, GoOS: "linux", KVM: func() bool { return true }}
+	hpFile := filepath.Join(t.TempDir(), "halt_poll_ns")
+	_ = os.WriteFile(hpFile, []byte("200000\n"), 0o644)
+	orchLin := &Orchestrator{Cfg: cfg, Runner: &fakeRunner{paths: map[string]string{"firecracker": "/usr/bin/firecracker"}, startPID: 7171}, GoOS: "linux", HaltPollPath: hpFile, KVM: func() bool { return true }}
 	if mode, _, err := orchLin.DetectRuntime(); err != nil || mode != RuntimeFirecrackerKVM {
 		t.Fatalf("Linux KVM detect failed: %s err=%v", mode, err)
+	}
+	if stLin, err := orchLin.Up(); err != nil || !stLin.KVMHaltPollZeroed {
+		t.Fatalf("expected Linux KVM Orchestrator.Up to clamp halt_poll_ns=0: st=%+v err=%v", stLin, err)
+	}
+	if rawHP, _ := os.ReadFile(hpFile); strings.TrimSpace(string(rawHP)) != "0" {
+		t.Fatalf("expected halt_poll_ns=0 on disk, got %q", string(rawHP))
 	}
 	if args := orchLin.BuildLaunchArgs(RuntimeFirecrackerKVM, BuildManifest{VMConfigPath: "/tmp/vm.json"}); len(args) != 3 {
 		t.Fatalf("unexpected firecracker args: %v", args)

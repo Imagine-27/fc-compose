@@ -26,6 +26,158 @@ import (
 // GuestJITExecutionProof is returned in RAM over virtio-vsock port 10443 by the ephemeral gh-runner microVM (#2, #3).
 type GuestJITExecutionProof = guestwire.GuestJITExecutionProof
 
+// KVMHaltPollParamPath is the Linux host KVM module parameter controlling vCPU halt-polling spin duration (#19).
+const KVMHaltPollParamPath = "/sys/module/kvm/parameters/halt_poll_ns"
+
+// ClampKVMHaltPoll sets Linux host /sys/module/kvm/parameters/halt_poll_ns to 0 so idle microVMs
+// enter true KVM HLT/WFI sleep immediately (34x idle CPU reduction across multi-VM slots, #19).
+// When paramPath does not exist (e.g. non-KVM dev hosts), it returns (false, nil).
+func ClampKVMHaltPoll(paramPath string) (bool, error) {
+	p := strings.TrimSpace(paramPath)
+	if p == "" {
+		p = KVMHaltPollParamPath
+	}
+	raw, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("fccompose: read %s: %w", p, err)
+	}
+	if strings.TrimSpace(string(raw)) == "0" {
+		return true, nil
+	}
+	if err := os.WriteFile(p, []byte("0\n"), 0o644); err != nil {
+		return false, fmt.Errorf("fccompose: clamp %s to 0: %w", p, err)
+	}
+	return true, nil
+}
+
+// ReadHostProcMounts reads /proc/mounts best-effort on Linux hosts.
+func ReadHostProcMounts() string {
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// IsSharedOrNetworkFSType reports whether fsType is a host-shared FUSE/virtiofs or network filesystem
+// unsuitable for direct Firecracker .ext4 block backing (#19).
+func IsSharedOrNetworkFSType(fsType string) bool {
+	ft := strings.ToLower(strings.TrimSpace(fsType))
+	switch ft {
+	case "virtiofs", "9p", "nfs", "nfs4", "cifs", "smb", "smbfs", "efs", "lustre", "glusterfs", "sshfs", "vboxsf":
+		return true
+	}
+	return ft == "fuse" || strings.HasPrefix(ft, "fuse.")
+}
+
+// MountFSTypeForPath resolves the backing filesystem type for targetPath from /proc/mounts text
+// using longest-mountpoint-prefix matching (#19).
+func MountFSTypeForPath(targetPath, procMounts string) string {
+	if strings.TrimSpace(targetPath) == "" || strings.TrimSpace(procMounts) == "" {
+		return ""
+	}
+	cleanTarget := filepath.Clean(targetPath)
+	bestLen := -1
+	bestFS := ""
+	for _, line := range strings.Split(procMounts, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		mp := filepath.Clean(strings.ReplaceAll(fields[1], `\040`, " "))
+		fsType := fields[2]
+		match := mp == "/" && strings.HasPrefix(cleanTarget, "/")
+		if !match {
+			match = cleanTarget == mp || strings.HasPrefix(cleanTarget, mp+string(filepath.Separator))
+		}
+		if match && len(mp) > bestLen {
+			bestLen = len(mp)
+			bestFS = fsType
+		}
+	}
+	return bestFS
+}
+
+// ValidateReadOnlyExt4Drive verifies that path is a non-empty regular .ext4 image file (#19).
+func ValidateReadOnlyExt4Drive(path string) (os.FileInfo, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return nil, errors.New("fccompose: empty .ext4 drive path")
+	}
+	if !strings.HasSuffix(strings.ToLower(p), ".ext4") {
+		return nil, fmt.Errorf("fccompose: read-only drive %s must carry .ext4 extension", p)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return nil, fmt.Errorf("fccompose: read-only drive %s must be a non-empty regular .ext4 file", p)
+	}
+	return info, nil
+}
+
+// StageReadOnlyExt4Local validates a read-only .ext4 drive and stages it onto guest/host-local
+// NVMe/ext4 storage whenever the source path resides on virtiofs, 9p, FUSE, or network mounts (#19).
+func StageReadOnlyExt4Local(srcPath, stageDir, procMounts string) (string, bool, error) {
+	info, err := ValidateReadOnlyExt4Drive(srcPath)
+	if err != nil {
+		return "", false, err
+	}
+	srcFS := MountFSTypeForPath(srcPath, procMounts)
+	if !IsSharedOrNetworkFSType(srcFS) {
+		return srcPath, false, nil
+	}
+	cleanStage := strings.TrimSpace(stageDir)
+	if cleanStage == "" {
+		return "", false, fmt.Errorf("fccompose: read-only drive %s is on %s and requires a local staging directory", srcPath, srcFS)
+	}
+	stageFS := MountFSTypeForPath(cleanStage, procMounts)
+	if IsSharedOrNetworkFSType(stageFS) {
+		return "", false, fmt.Errorf("fccompose: local staging directory %s cannot reside on shared/network filesystem %s", cleanStage, stageFS)
+	}
+	if err := os.MkdirAll(cleanStage, 0o755); err != nil {
+		return "", false, fmt.Errorf("fccompose: create local drive staging dir %s: %w", cleanStage, err)
+	}
+	_ = os.WriteFile(filepath.Join(cleanStage, ".metadata_never_index"), nil, 0o644)
+
+	stem := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+	dstPath := filepath.Join(cleanStage, fmt.Sprintf("%s-%d-%d.ext4", stem, info.Size(), info.ModTime().UTC().UnixNano()))
+	if dstInfo, statErr := os.Stat(dstPath); statErr == nil && dstInfo.Mode().IsRegular() && dstInfo.Size() == info.Size() {
+		return dstPath, true, nil
+	}
+
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", false, fmt.Errorf("fccompose: open %s for local staging: %w", srcPath, err)
+	}
+	defer func() { _ = in.Close() }()
+
+	tmpFile, err := os.CreateTemp(cleanStage, stem+"-*.ext4.tmp")
+	if err != nil {
+		return "", false, fmt.Errorf("fccompose: create temp staged .ext4 in %s: %w", cleanStage, err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", false, fmt.Errorf("fccompose: stage %s to local disk: %w", srcPath, err)
+	}
+	_ = tmpFile.Chmod(0o444)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", false, err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", false, fmt.Errorf("fccompose: commit staged drive %s: %w", dstPath, err)
+	}
+	return dstPath, true, nil
+}
+
 // HostCommandRunner abstracts host network/VMM commands (ip, iptables, firecracker) for deterministic testing.
 type HostCommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) error
@@ -95,6 +247,12 @@ type KVMFirecrackerSlotBackend struct {
 	MaxConsoleBytes int64
 	// DenyTCPPorts are destination ports no guest of the slot may open a connection to.
 	DenyTCPPorts []int
+	// HaltPollPath overrides /sys/module/kvm/parameters/halt_poll_ns for zero-spin KVM halt-poll clamping (#19).
+	HaltPollPath string
+	// LocalDriveStageDir overrides where read-only .ext4 drives on virtiofs/network mounts are staged locally (#19).
+	LocalDriveStageDir string
+	// ProcMounts returns /proc/mounts contents for shared/virtiofs mount detection (#19).
+	ProcMounts func() string
 	// Jail, when enabled, runs every VMM of the slot under Firecracker's jailer.
 	Jail         SlotJail
 	Runner       HostCommandRunner
@@ -124,6 +282,8 @@ func NewKVMFirecrackerSlotBackend(fcBin, kernelPath string, vcpu, memMiB int64) 
 		KernelPath:     kernelPath,
 		VCPU:           vcpu,
 		MemMiB:         memMiB,
+		HaltPollPath:   KVMHaltPollParamPath,
+		ProcMounts:     ReadHostProcMounts,
 		Runner:         ExecHostCommandRunner{},
 		Prober:         NetHealthProber{},
 		ReadyTimeout:   15 * time.Second,
@@ -206,11 +366,55 @@ func (b *KVMFirecrackerSlotBackend) BootSlot(ctx context.Context, plan CISlotPla
 	return nil
 }
 
+func (b *KVMFirecrackerSlotBackend) stagePlanReadOnlyDrives(plan CISlotPlan) (CISlotPlan, error) {
+	mounts := ""
+	if b.ProcMounts != nil {
+		mounts = b.ProcMounts()
+	}
+	stageDir := strings.TrimSpace(b.LocalDriveStageDir)
+	if stageDir == "" && len(plan.Nodes) > 0 {
+		slotWorkRoot := filepath.Dir(filepath.Dir(plan.Nodes[0].VMConfigPath))
+		candidate := filepath.Join(slotWorkRoot, "local-golden")
+		if IsSharedOrNetworkFSType(MountFSTypeForPath(candidate, mounts)) {
+			candidate = filepath.Join(os.TempDir(), "fc-compose-local-golden")
+		}
+		stageDir = candidate
+	}
+	plan.Nodes = append([]CISlotNode(nil), plan.Nodes...)
+	for i, n := range plan.Nodes {
+		if _, err := os.Stat(n.GoldenRootfsPath); err != nil {
+			return plan, fmt.Errorf("fccompose: missing golden rootfs %s: %w", n.GoldenRootfsPath, err)
+		}
+		localGolden, _, err := StageReadOnlyExt4Local(n.GoldenRootfsPath, stageDir, mounts)
+		if err != nil {
+			return plan, err
+		}
+		plan.Nodes[i].GoldenRootfsPath = localGolden
+		if n.RunnerDrivePath != "" {
+			if _, statErr := os.Stat(n.RunnerDrivePath); statErr == nil {
+				localRunner, _, rerr := StageReadOnlyExt4Local(n.RunnerDrivePath, stageDir, mounts)
+				if rerr != nil {
+					return plan, rerr
+				}
+				plan.Nodes[i].RunnerDrivePath = localRunner
+			}
+		}
+	}
+	return plan, nil
+}
+
 func (b *KVMFirecrackerSlotBackend) bootSlot(ctx context.Context, plan CISlotPlan, payload JITRunnerPayload) error {
 	if !SlotValid(plan.Slot) {
 		return fmt.Errorf("fccompose: invalid slot %d", plan.Slot)
 	}
 	plan, err := b.useJailSockets(plan)
+	if err != nil {
+		return err
+	}
+	// Clamp host KVM halt_poll_ns=0 best-effort before booting slot microVMs (#19).
+	_, _ = ClampKVMHaltPoll(b.HaltPollPath)
+
+	plan, err = b.stagePlanReadOnlyDrives(plan)
 	if err != nil {
 		return err
 	}

@@ -44,8 +44,14 @@ func TestClusterOrchestratorUpStatusDownAndRollback(t *testing.T) {
 		paths:    map[string]string{"qemu-system-aarch64": "/bin/q"},
 		startPID: 1001,
 	}
+	hpPath := filepath.Join(t.TempDir(), "cluster_halt_poll_ns")
+	_ = os.WriteFile(hpPath, []byte("200000\n"), 0o644)
+	rootfsFile := filepath.Join(t.TempDir(), "node.ext4")
+	_ = os.WriteFile(rootfsFile, []byte("EXT4-CLUSTER"), 0o644)
+	cfg.RootfsPath = rootfsFile
+
 	// Wrap runner to issue unique PIDs per VM
-	orch := &Orchestrator{Cfg: cfg, Runner: fr, GoOS: "darwin"}
+	orch := &Orchestrator{Cfg: cfg, Runner: fr, GoOS: "darwin", HaltPollPath: hpPath}
 	prober := &fakeProber{}
 	cluster := &ClusterOrchestrator{
 		Orch:         orch,
@@ -67,8 +73,36 @@ func TestClusterOrchestratorUpStatusDownAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterUp failed: %v", err)
 	}
-	if len(st.Nodes) != 5 || !st.ZeroCloud {
+	if len(st.Nodes) != 5 || !st.ZeroCloud || !st.KVMHaltPollZeroed {
 		t.Fatalf("unexpected cluster state: %+v", st)
+	}
+	if st.Nodes[0].GuestIP != "172.16.0.10" || st.Nodes[0].TailTarget != "make fc-kernel-tail" {
+		t.Fatalf("expected guest IP and tail target on cluster node: %+v", st.Nodes[0])
+	}
+	renderedMap := FormatServiceEndpointMap(BuildClusterEndpointRows(st))
+	for _, want := range []string{
+		"Firecracker MicroVM Service-to-Endpoint Map:",
+		"http://127.0.0.1:8443/",
+		"172.16.0.10:8443",
+		"make fc-kernel-tail",
+		"make fc-postgres-tail",
+		"make fc-api-tail",
+		"Tail Service   : make fc-<svc>-tail",
+	} {
+		if !strings.Contains(renderedMap, want) {
+			t.Fatalf("FormatServiceEndpointMap missing %q:\n%s", want, renderedMap)
+		}
+	}
+	previewMap := FormatServiceEndpointMap(BuildClusterEndpointRows(ClusterState{}))
+	if !strings.Contains(previewMap, "state=stopped") || !strings.Contains(previewMap, "make fc-chain-node-tail") {
+		t.Fatalf("expected default topology preview map when cluster stopped:\n%s", previewMap)
+	}
+	rtMap := FormatServiceEndpointMap(BuildRuntimeEndpointRows(RuntimeState{State: StateRunning, StateName: "running", PID: 1001}))
+	if !strings.Contains(rtMap, "healthy=true") || !strings.Contains(rtMap, "make fc-web-app-tail") {
+		t.Fatalf("unexpected runtime endpoint map:\n%s", rtMap)
+	}
+	if TailMakeTarget("gh-runner") != "make fc-runner-tail" || TailMakeTarget("") != "make fc-logs-tail" || LocalGuestEndpoint("", 0) != "172.16.0.10 (internal)" {
+		t.Fatal("unexpected TailMakeTarget or LocalGuestEndpoint fallback")
 	}
 	// Verify strict topological boot order
 	for i := 1; i < len(st.Nodes); i++ {

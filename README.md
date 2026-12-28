@@ -2,22 +2,43 @@
 
 # fc-compose
 
-**Zero-YAML Multi-MicroVM Compose & Ephemeral Graviton Spot CI Engine for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, 24 AWS Kani Formal Proofs.**
+**Zero-YAML Multi-MicroVM Compose & Portable Bare-Metal `/dev/kvm` CI Engine for AWS Firecracker — Native Rust (`#![forbid(unsafe_code)]`, `#![no_std]` kernel crates) & Pure Go, Zero External Dependencies, 24 AWS Kani Formal Proofs.**
 
-> **Zero third-party dependencies in either language:** Use the **Rust workspace** (`rust/`, zero external Cargo crates, **24 `#[cfg(kani)]` AWS Kani CBMC proof harnesses**) **or** the **pure Go CLI** (`go >= 1.24`, zero external Go modules) — both are compiled from the exact same Gospel-specified OCaml kernels (`lifecycle.{mli,ml}`, `topology.{mli,ml}`). Zero Docker, zero Kubernetes, zero YAML.
+> **Zero third-party dependencies in either language:** Use the **Rust workspace** (`rust/`, zero external Cargo crates, **24 `#[cfg(kani)]` AWS Kani CBMC proof harnesses**) **or** the **pure Go CLI** (`go >= 1.24`, zero external Go modules) — both are compiled from the exact same Gospel-specified OCaml kernels (`lifecycle.{mli,ml}`, `topology.{mli,ml}`). Zero Docker, zero Kubernetes, zero new YAML DSL.
+>
+> **Docs:** **[Cloud & Bare-Metal `/dev/kvm` Compatibility Matrix (`CLOUDS.md`)](CLOUDS.md)** · **[System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** · **[Coverage Matrix (`docs/coverage-matrix.md`)](docs/coverage-matrix.md)**
 
 AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orchestration and multi-service CI jobs normally force teams back into Kubernetes, `containerd`, Docker-in-VM (`dockerd`), or fragile whitespace-sensitive YAML files.
 
-`fc-compose` gives you Docker Compose ergonomics for **AWS Firecracker microVMs** — both **locally** (Linux KVM + macOS Apple Silicon) and as a **Scale-to-Zero AWS Graviton Bare-Metal Spot GitHub Actions CI Pipeline** (`v0.4.0`):
+`fc-compose` (`v0.5.0`) gives you instant multi-service ergonomics for **AWS Firecracker microVMs** — locally on Linux KVM and Apple Silicon macOS, inside GitHub Cloud nested `/dev/kvm` runners, and across any bare-metal cloud fleet:
 
-- **Alpine Linux 3.21 Golden Rootfs Standard (`fc-compose ci-exec` on GitHub Cloud `/dev/kvm` + AWS Graviton Spot):** Every Firecracker guest microVM standardizes on immutable read-only **Alpine Linux 3.21 (`alpine-minirootfs-3.21.3`)** `.ext4` rootfs images (`IsReadOnly: true`) paired with `overlayfs`-backed volatile `tmpfs` RAM for JIT runner credentials (`token_on_disk: false`), pre-warmed Go stdlib/module overlay caches, optional read-only `/scratch/export` artifact harvesting (`-export-dir`) prior to slot wipe, and ephemeral per-job `.ext4` scratch drives shredded on teardown — running directly on GitHub Cloud `ubuntu-24.04` `/dev/kvm` runners (`$0.00` AWS EC2 spend) or AWS Graviton `.metal` Spot hosts.
-- **Adaptive Single-VM & Multi-MicroVM Service DAGs per CI Job (zero Docker-in-VM):** Pure compiler/library repos (`SingleVMRunnerTopology`) boot a lightweight 1-microVM ephemeral `gh-runner`, while stateful service repos (`CITopology`) boot an isolated `fcbr<slot>` (`172.16.<slot>.0/24`) bridge running sibling `postgres`, `chain-node`, `migrate`, and `api` microVMs alongside `gh-runner` — shardable across host slot ranges via `-min-slot`, `-max-slots`, and `-only-repos`.
-- **Jailed slots (`ci-exec` and `ci-smoke`, `-jailer-bin /usr/local/bin/jailer -jail-uid N`):** every microVM process runs under Firecracker's `jailer` in its own chroot, mount and PID namespaces and cgroup v2 limits, as an unprivileged user you choose (give each slot its own). Firecracker's seccomp filters stay on. Before a job is delivered, the engine reads `/proc` for every VMM thread and refuses the job unless all of that is in force (`FC_JAIL_VERIFIED`). With or without a jail, a job cannot reach other slots, link-local services such as instance metadata, or the host, and a blocking rule that fails to install stops the boot. Exported files are read with `debugfs`, never by mounting the guest's drive; a jailed slot also needs `setpriv`. Run the escape test as root on Linux: `FC_JAIL_REAL=/usr/local/bin/jailer go test ./pkg/fccompose -run TestJailEscapeReal -v`.
-- **One GitHub job per microVM (`ci-exec -actions-runner <name>`):** GitHub's own runner comes from a read-only drive, `<golden-dir>/<name>.ext4`, shared by every runner image. Its single-use JIT config is read from standard input and stays in memory, never in an argument or a file on the host. `-timeout` ends a job at its limit: a minute before it, the guest interrupts GitHub's runner, so GitHub hears at once that the job is over, and at the limit the host stops the microVM. `-job-wait` stops a runner that GitHub gives no job, and `-deny-tcp` closes outbound ports for the slot. The exit code is the job's own: 124 means it ran out of time, 125 that the guest vanished. SIGINT or SIGTERM tears the slot down first. A microVM can have up to 16 vCPUs and 16 GiB.
-- **A system disk the job can change:** a runner image that holds the file `/etc/fc-runner/writable` gets a layer on the job's own scratch drive as its root, so `apt-get install` works; the image underneath stays read-only and the layer goes with the slot. An image that holds the program `/etc/fc-runner/exec` has it started in place of the job's command, with that command as its arguments, to start a daemon or change user first. Images without these files behave as before.
-- **Caller-named sibling microVMs (`ci-exec -siblings`):** `-siblings name:port[:mem_mib[:id]],...` boots up to eight caller-named sibling microVMs beside the runner, each from `<golden-dir>/<name>.ext4`, at `172.16.<slot>.<10+id>`. An image supplies its own service through an executable `/etc/fc-service/start`; the guest init runs it, waits for the port, and prints `FC_SERVICE_READY` with the guest uptime (`uptime_ms`) and the uptime at which the service was launched (`init_ms`), so kernel boot and service start are reported separately (`FC_SIBLING_READY ... guest_uptime_ms=… service_start_ms=…`). The runner gets each address as `FC_SVC_<NAME>=ip:port` and is held until every sibling accepts a TCP connection. `-runner-image` picks the runner's rootfs by name, and `-cache-drive` attaches a third drive mounted at `/run/cache` (`FC_CACHE_DIR`). Named siblings boot with the kernel's own log quieted; warnings, errors and everything the guest init prints are still written.
-- **Secretless `virtio-vsock` JIT runner injection:** Single-use GitHub Actions `generate-jitconfig` payloads are minted in host RAM on signed `workflow_job.queued` webhooks and streamed directly over Firecracker's `virtio-vsock` Unix domain socket (`CONNECT 10443`) — no runner registration token ever touches a rootfs image, disk file, or kernel command line.
-- **Formally proved FinOps & Scale-to-Zero (`$0.00` idle cost):** ARM64 Graviton bare-metal Spot hosts (`c7g.metal`, `c8g.metal-24xl`, `c9g.metal-48xl`) arm a hard dead-man `shutdown -h +<mins>` timer on line 1 of user-data (enforcing `SpendWithinCap`), enforce zero inbound ports (`SecurityGroupIngress: []`), and self-terminate (`InstanceInitiatedShutdownBehavior: terminate`) only when `IdleDrainSafe` proves `active_slots == 0 && starting_slots == 0 && idle_secs >= min_idle_secs`.
+- **34x Idle-CPU Reduction via Zero-Spin KVM & Sibling Discipline (`v0.5.0`, `#19`, `#21`):** Clamps Linux host `/sys/module/kvm/parameters/halt_poll_ns` to `0` (`ClampKVMHaltPoll` in `up`, `cluster-up`, `ci-exec`, and `ci-cfn` user-data), stages read-only `.ext4` drives onto local NVMe/ext4 storage instead of `virtiofs`/network mounts (`StageReadOnlyExt4Local`), quiets sibling kernel serial logs, and enforces zero-spin sibling service profiles (`on-tx-automine` chain nodes without `--block-time`, wakeable `20s` long-polling queues with a `>= 50ms` poll floor) — cutting 14-microVM idle load from **235.3% to 6.9% host CPU** (**99.3% guest idle**).
+- **Full Service-to-Endpoint Map & `make fc-*-tail` Live Console Targets (`v0.5.0`, `#20`):** `fc-compose up`, `status`, `cluster-up`, and `cluster-status` render a complete **`Firecracker MicroVM Service-to-Endpoint Map`** (`[L0..L4]` service, host URL `->` guest `172.16.0.<10+id>:<port>`, `virtio-vsock` CID, health probe status, and `make fc-<svc>-tail` target), paired with static-pattern `Makefile` log tailing (`make fc-api-tail`, `make fc-postgres-tail`, `make fc-chain-node-tail`, `make fc-runner-tail`, `make fc-all-tail`, `make fc-logs-tail`).
+- **Raw `.ext4` Content-Addressed Image Storage (Zero Docker / Zero ECR):** Every guest boots from immutable read-only `.ext4` filesystems (`IsReadOnly: true`, verified via `SHA256SUMS` + Ed25519 release signatures) distributed over S3 / S3-compatible object storage / GitHub Releases and cached directly on host NVMe (`/var/lib/fc-cloud/golden/*.ext4`), paired with volatile RAM `tmpfs` for JIT credentials (`token_on_disk: false`) and ephemeral per-job `.ext4` scratch drives wiped on teardown.
+- **Three Front Doors → One Proved `fc-plan.json` Config IR:** Zero new YAML DSL to learn — compile microVM plans via (1) `from-cdk` from synthesized AWS CDK / CloudFormation JSON with infrastructure drift parity, (2) `from-compose` from existing `compose.yaml` files for 1-command Docker migration, or (3) Gospel-proved OCaml topologies (`topology.ml`) + `-siblings name:port[:mem_mib[:id]]` CLI flags.
+- **Jailed Multi-Tenant Slots (`-jailer-bin /usr/local/bin/jailer -jail-uid N`):** Every microVM runs inside Firecracker's `jailer` (`chroot`, isolated PID/mount namespaces, `cgroup v2` ceilings, `seccomp=2`, `CapEff=0`, per-slot unprivileged UID, and fail-closed `iptables` cross-slot/IMDS/host drop rules). `/proc` verification (`FC_JAIL_VERIFIED`) gates every VMM thread before any secret traverses `virtio-vsock:10443`, continuously regression-tested by `TestJailEscapeReal` (`10/10` escape attempts blocked).
+- **One GitHub Job per Ephemeral MicroVM (`ci-exec -actions-runner <name>`):** Streams single-use GitHub Actions `--jitconfig` tokens strictly in memory (`stdin` `->` `virtio-vsock` port `10443`), interrupts the runner gracefully 60s before `-timeout` (exit code `124`), harvests `/scratch/export` in user space via unprivileged `debugfs` (`-export-dir`), supports opt-in `/etc/fc-runner/writable` scratch overlays and `-cache-drive` (`/run/cache`), and scales up to 16 vCPUs and 16 GiB RAM per microVM.
+- **Formally Proved FinOps & Scale-to-Zero (`$0.00` Idle Cost):** Bare-metal Spot hosts arm a hard dead-man `shutdown -h +<mins>` timer on line 1 of user-data (`SpendWithinCap`), expose `0` inbound ports (`SecurityGroupIngress: []`), and self-terminate (`InstanceInitiatedShutdownBehavior: terminate`) only when `IdleDrainSafe` proves `active_slots == 0 && starting_slots == 0 && idle_secs >= min_idle_secs`.
+
+---
+
+## Multi-Cloud Bare-Metal & Nested-`/dev/kvm` Portability
+
+`fc-compose` runs unchanged on **any Linux `/dev/kvm` host (`arm64` or `x86_64`)**. Full provider table and live test receipts live in **[CLOUDS.md](CLOUDS.md)**:
+
+1. **Hyperscalers:** AWS EC2 `.metal` (`c7g.metal`, `c8g.metal-24xl`, `c7i.metal-24xl`), Google Cloud GCP Bare Metal (`c3-standard-192-metal`, `c4-standard-288-metal`) + `N2`/`C3` nested `/dev/kvm`, Microsoft Azure BareMetal + `Dv5`/`Ev5` nested `/dev/kvm`, Oracle Cloud OCI (`BM.Standard.A1.160` ARM64 & `BM.Standard3.64`), IBM Cloud Bare Metal (Classic & VPC), and Alibaba Cloud Bare Metal (`ecs.ebmg*`).
+2. **Dedicated Bare-Metal & Developer Clouds:** Hetzner Dedicated (`AX102`, `EX130`, `RX170` ARM64), OVHcloud Bare Metal, Equinix Metal, Latitude.sh, Vultr Bare Metal, Scaleway Elastic Metal, DigitalOcean Droplets (nested `/dev/kvm`), and Linode / Akamai Dedicated CPU KVM.
+3. **AI, On-Premise & Local Metal:** CoreWeave / Lambda bare-metal Linux KVM nodes, On-Premise Linux `/dev/kvm` racks, GitHub Cloud `ubuntu-24.04` / `ubuntu-24.04-arm` nested `/dev/kvm`, and Apple Silicon M3/M4/M5/M6 macOS (`Virtualization.framework` nested KVM).
+
+---
+
+## Unified Developer Workflow: `fc-compose` (OSS) → `fc-cloud` (Hosted & BYO-Metal)
+
+- **Local & Laptop (`fc-compose` Apache-2.0 OSS CLI):** Boot identical multi-microVM service DAGs locally (`fc-compose cluster-up`, `fc-compose status`, `make fc-api-tail`) with `halt_poll_ns=0` zero-spin efficiency.
+- **GitHub Cloud or Self-Managed Metal (`fc-compose ci-exec` / `ci-fleet`):** Run isolated per-job microVM topologies inside standard GitHub runners or self-terminating Spot bare metal (`fc-compose ci-cfn`).
+- **Managed Scale (`fc-cloud` Hosted & BYO-Metal Platform):** Promote the exact same `fc-plan.json` Config IR and content-addressed S3 `.ext4` golden images to `fc-cloud` for instant pre-warmed bare-metal slot pools, managed GitHub App webhook dispatch, or zero-ops orchestration over attached BYO-Metal hosts across any cloud in [CLOUDS.md](CLOUDS.md).
+
+---
 
 ## Quickstart
 
@@ -26,49 +47,45 @@ AWS Firecracker is intentionally a single-microVM VMM. Multi-service local orche
 make plan
 make rust-plan
 
-# 2. Inspect a per-job isolated CI slot bridge + multi-microVM DAG (fcbr<slot> 172.16.<slot>.0/24)
+# 2. Boot or inspect the local multi-microVM cluster + Service-to-Endpoint Map
+make prepare KERNEL_DIR=/path/to/firecracker-kernels
+make cluster-up KERNEL_DIR=/path/to/firecracker-kernels
+make cluster-status
+
+# 3. Tail live console logs for any specific microVM service or all services
+make fc-postgres-tail
+make fc-chain-node-tail
+make fc-api-tail
+make fc-all-tail
+
+# 4. Inspect a per-job isolated CI slot bridge + multi-microVM DAG (fcbr<slot> 172.16.<slot>.0/24)
 make ci-plan
 cargo run --manifest-path rust/Cargo.toml -- ci-plan --slot 3 --job 42001 --repo Imagine-27/fc-compose
 
-# 3. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle cost)
+# 5. Synthesize zero-YAML AWS Graviton Bare-Metal Spot CloudFormation JSON ($0.00 idle, halt_poll_ns=0)
 make ci-cfn
 
-# 4. Inspect multi-repo self-hosted runner label cutover & 12-repo zero-inbound fleet poller
-make ci-cutover
-make ci-fleet
-
-# 5. Run live 6-microVM /dev/kvm Firecracker v1.19.0 + virtio-vsock 10443 E2E smoke test (Linux KVM root)
+# 6. Run live 6-microVM /dev/kvm Firecracker v1.19.0 + virtio-vsock 10443 E2E smoke test (Linux KVM)
 sudo ./fc-compose ci-smoke -slot 1 -job-id 42001 -repo Imagine-27/fc-compose
 
-# 6. Run Go + Rust tests and all 24 AWS Kani CBMC formal proofs
+# 7. Run Go + Rust tests (>= 90% coverage, zero external deps) and all 24 AWS Kani formal proofs
 make test
 make kani
 ```
 
-## Local Multi-MicroVM Cluster Commands
-
-```bash
-# Verify Firecracker kernel binary headers (ARM64 ARM\x64 or amd64 Xen PVH) + SHA-256 manifest
-make prepare KERNEL_DIR=/path/to/firecracker-kernels
-
-# Boot or tear down a multi-microVM topological cluster (layer health gates + reverse-DAG teardown)
-make cluster-up KERNEL_DIR=/path/to/firecracker-kernels
-make cluster-status
-make cluster-down
-```
-
-## Example `fc-compose ci-plan` Output (`v0.4.0`)
+## Example `fc-compose cluster-status` Output (`v0.5.0`)
 
 ```text
-=== Zero-YAML Ephemeral Firecracker CI Job Slot #1 (Imagine-27/fc-compose job=42001) ===
-Bridge: fcbr1 (172.16.1.1/24)  Subnet: 172.16.1.0/24  Labels: [self-hosted,linux,arm64,fc-compose]
-
-  [L0] microvm-kernel  ip=172.16.1.10  tap=tap-s1v0    cid=116  http://172.16.1.10:8443/
-  [L1] postgres        ip=172.16.1.11  tap=tap-s1v1    cid=117  postgres://172.16.1.11:55432
-  [L1] chain-node      ip=172.16.1.12  tap=tap-s1v2    cid=118  http://172.16.1.12:8545/
-  [L2] migrate         ip=172.16.1.13  tap=tap-s1v3    cid=119  (one-shot)
-  [L3] api             ip=172.16.1.14  tap=tap-s1v4    cid=120  http://172.16.1.14:3937/
-  [L4] gh-runner       ip=172.16.1.21  tap=tap-s1v11   cid=127  vsock://127:10443/jit-runner [ephemeral --jitconfig]
+=== fc-compose v0.5 Multi-MicroVM Cluster (firecracker-kvm · arm64 · zero_cloud=true · halt_poll_zeroed=true) ===
+Firecracker MicroVM Service-to-Endpoint Map:
+  [L0] microvm-kernel   http://127.0.0.1:8443/                                   -> 172.16.0.10:8443       cid=3    state=running   healthy=true   make fc-kernel-tail
+  [L1] postgres         postgres://postgres@127.0.0.1:55432/app?sslmode=disable  -> 172.16.0.11:55432      cid=4    state=running   healthy=true   make fc-postgres-tail
+  [L1] chain-node       http://127.0.0.1:8545/                                   -> 172.16.0.12:8545       cid=5    state=running   healthy=true   make fc-chain-node-tail
+  [L2] migrate          (one-shot SQL migrations)                                -> 172.16.0.13 (internal) cid=6    state=running   healthy=true   make fc-migrate-tail
+  [L3] api              http://127.0.0.1:3937/                                   -> 172.16.0.14:3937       cid=7    state=running   healthy=true   make fc-api-tail
+  [L4] web-app          http://127.0.0.1:8080/                                   -> 172.16.0.18:8080       cid=11   state=running   healthy=true   make fc-web-app-tail
+Tail Service   : make fc-<svc>-tail  (all: make fc-all-tail | serial: make fc-logs-tail)
+Stop Cluster   : make cluster-down
 ```
 
 ## Formal Verification (24 AWS Kani CBMC Harnesses + Gospel Contracts)
@@ -76,7 +93,7 @@ Bridge: fcbr1 (172.16.1.1/24)  Subnet: 172.16.1.0/24  Labels: [self-hosted,linux
 All Tier-1 lifecycle, FinOps, vsock security, and DAG isolation predicates are formally specified in Gospel (`pkg/fccompose/lifecycle.mli`, `pkg/fccompose/topology.mli` — `19/19` specified, `0` unspecified), compiled to zero-dependency Go and `#![no_std]` `#![forbid(unsafe_code)]` Rust, and model-checked over all 64-bit inputs by **AWS Kani (`cargo kani --workspace` — 24/24 harnesses verified, 0 failures)**:
 
 - **MicroVM & Kernel Integrity (`fc-lifecycle`):** `vm_config_valid`, `kernel_header_valid` (`ARM\x64` + `Xen` PVH ELF), `transition_allowed`, `zero_cloud_safe`, `can_start_services`.
-- **Cloud FinOps, Secretless JIT & Graviton Host Safety (`fc-lifecycle`):**
+- **Cloud FinOps, Secretless JIT & Bare-Metal Host Safety (`fc-lifecycle`):**
   - `spend_within_cap` — proves `max_price_cents_per_hr * max_uptime_mins <= cap_cents * 60` without 64-bit overflow.
   - `idle_drain_safe` — proves scale-to-zero self-termination never triggers while any slot is active or starting (`active_slots == 0 && starting_slots == 0 && idle_secs >= min_idle_secs >= 30`).
   - `jit_delivery_safe` — proves JIT runner tokens are rejected unless HMAC-verified, ephemeral, delivered strictly over `virtio-vsock`, and never persisted to disk.

@@ -331,3 +331,116 @@ func TestDeniedPorts(t *testing.T) {
 		t.Fatalf("16 ports must be split over two rules: %v", got)
 	}
 }
+
+func TestZeroSpinSiblingProfilesValidationAndScripts(t *testing.T) {
+	// 1. DefaultSiblingProfile assigns strict zero-spin idle modes
+	if p := DefaultSiblingProfile("chain-node"); p.IdleMode != IdleModeOnTxAutomine || !p.ZeroPeriodicTimers || !p.QuietKernelLog {
+		t.Fatalf("unexpected chain-node profile: %+v", p)
+	}
+	if p := DefaultSiblingProfile("anvil-main"); p.IdleMode != IdleModeOnTxAutomine || p.DefaultPort != 8545 {
+		t.Fatalf("unexpected anvil profile: %+v", p)
+	}
+	if p := DefaultSiblingProfile("sqs-local"); p.IdleMode != IdleModeWakeableLongPoll || p.LongPollWaitSecs != 20 || p.MinPollFloorMillis < 50 {
+		t.Fatalf("unexpected sqs profile: %+v", p)
+	}
+	if p := DefaultSiblingProfile("migrate"); p.IdleMode != IdleModeOneShotHalt {
+		t.Fatalf("unexpected migrate profile: %+v", p)
+	}
+	if p := DefaultSiblingProfile("postgres16"); p.IdleMode != IdleModeEventDriven || p.DefaultPort != 55432 {
+		t.Fatalf("unexpected postgres16 profile: %+v", p)
+	}
+	if p := DefaultSiblingProfile("valkey8"); p.IdleMode != IdleModeEventDriven || p.DefaultPort != 6379 {
+		t.Fatalf("unexpected valkey8 profile: %+v", p)
+	}
+
+	// 2. ValidateZeroSpinSiblingArgs blocks periodic block-mining flags and sub-50ms polling loops
+	if err := ValidateZeroSpinSiblingArgs("chain-node", []string{"--host", "0.0.0.0", "--silent"}, 0); err != nil {
+		t.Fatalf("on-tx automining args should pass: %v", err)
+	}
+	if err := ValidateZeroSpinSiblingArgs("geth-dev", []string{"--dev", "--dev.period", "0"}, 0); err != nil {
+		t.Fatalf("geth --dev.period 0 (on-tx only) should pass: %v", err)
+	}
+	if err := ValidateZeroSpinSiblingArgs("geth-dev", []string{"--dev", "--dev.period=0"}, 250*time.Millisecond); err != nil {
+		t.Fatalf("geth --dev.period=0 with 250ms floor should pass: %v", err)
+	}
+	for _, badArgs := range [][]string{
+		{"--block-time", "1"},
+		{"--block-time=2"},
+		{"-b", "1"},
+		{"--blockTime=1"},
+		{"--dev.period", "1"},
+		{"--dev.period=2"},
+	} {
+		if err := ValidateZeroSpinSiblingArgs("chain-node", badArgs, 0); err == nil {
+			t.Fatalf("expected chain-node periodic mining args %v to be rejected", badArgs)
+		}
+	}
+	if err := ValidateZeroSpinSiblingArgs("sqs", []string{"--busy-poll"}, 250*time.Millisecond); err == nil {
+		t.Fatal("expected --busy-poll on queue sibling to be rejected")
+	}
+	if err := ValidateZeroSpinSiblingArgs("sqs", nil, 10*time.Millisecond); err == nil {
+		t.Fatal("expected 10ms (< 50ms floor) idle poll interval to be rejected")
+	}
+
+	// 3. RenderZeroSpinServiceScript emits zero-spin /etc/fc-service/start launchers
+	chainScript, err := RenderZeroSpinServiceScript("anvil", 0)
+	if err != nil || !strings.Contains(chainScript, "FC_IDLE_MODE=on-tx-automine") || strings.Contains(chainScript, "--block-time") {
+		t.Fatalf("unexpected anvil zero-spin script: err=%v\n%s", err, chainScript)
+	}
+	queueScript, err := RenderZeroSpinServiceScript("sqs", 9324)
+	if err != nil || !strings.Contains(queueScript, "--wait-time-seconds 20") || !strings.Contains(queueScript, "--min-poll-ms 250") {
+		t.Fatalf("unexpected sqs zero-spin script: err=%v\n%s", err, queueScript)
+	}
+	pgScript, err := RenderZeroSpinServiceScript("postgres16", 5432)
+	if err != nil || !strings.Contains(pgScript, "autovacuum=off") || !strings.Contains(pgScript, "bgwriter_delay=10000ms") {
+		t.Fatalf("unexpected postgres16 zero-spin script: err=%v\n%s", err, pgScript)
+	}
+	vkScript, err := RenderZeroSpinServiceScript("valkey8", 6379)
+	if err != nil || !strings.Contains(vkScript, "--hz 1") {
+		t.Fatalf("unexpected valkey8 zero-spin script: err=%v\n%s", err, vkScript)
+	}
+	customScript, err := RenderZeroSpinServiceScript("notary", 8090)
+	if err != nil || !strings.Contains(customScript, "/usr/local/bin/notary") {
+		t.Fatalf("unexpected custom zero-spin script: err=%v\n%s", err, customScript)
+	}
+	for _, badName := range []string{"gh-runner", "../bad", "BadUpper"} {
+		if _, err := RenderZeroSpinServiceScript(badName, 8080); err == nil {
+			t.Fatalf("expected invalid sibling name %q to fail", badName)
+		}
+	}
+	if _, err := RenderZeroSpinServiceScript("notary", 80); err == nil {
+		t.Fatal("expected privileged port 80 to fail RenderZeroSpinServiceScript")
+	}
+
+	// 4. Built-in CITopology enforces quiet kernel logs + fc.idle=... on every non-runner sibling
+	tmp := t.TempDir()
+	plan, err := BuildCISlotPlan(1, 88001, 1, "Imagine-27/ledger", []string{"self-hosted"}, filepath.Join(tmp, "g"), filepath.Join(tmp, "w"), CITopology())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSlotVMConfigs(plan, "/vmlinux", 2, 1024); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range plan.Nodes {
+		raw, rerr := os.ReadFile(n.VMConfigPath)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		var cfg FirecrackerSlotVMConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if n.IsRunner {
+			if strings.Contains(cfg.BootSource.BootArgs, "quiet ") {
+				t.Fatalf("runner must keep full kernel log: %s", cfg.BootSource.BootArgs)
+			}
+			continue
+		}
+		if !strings.HasPrefix(cfg.BootSource.BootArgs, "quiet ") || !strings.Contains(cfg.BootSource.BootArgs, "fc.idle=") {
+			t.Fatalf("sibling %s missing quiet or fc.idle boot args: %s", n.Name, cfg.BootSource.BootArgs)
+		}
+		if n.Name == "chain-node" && !strings.Contains(cfg.BootSource.BootArgs, "fc.idle=on-tx-automine") {
+			t.Fatalf("chain-node must enforce fc.idle=on-tx-automine: %s", cfg.BootSource.BootArgs)
+		}
+	}
+}

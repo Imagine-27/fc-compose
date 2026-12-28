@@ -63,6 +63,7 @@ type FirecrackerVMConfig struct {
 		KernelImagePath string `json:"kernel_image_path"`
 		BootArgs        string `json:"boot_args"`
 	} `json:"boot-source"`
+	Drives        []FirecrackerDrive `json:"drives,omitempty"`
 	MachineConfig struct {
 		VCPUCount  int64 `json:"vcpu_count"`
 		MemSizeMiB int64 `json:"mem_size_mib"`
@@ -83,6 +84,7 @@ type BuildManifest struct {
 	GuestCID         int64            `json:"guest_cid"`
 	VsockPath        string           `json:"vsock_path"`
 	VMConfigPath     string           `json:"vm_config_path"`
+	RootfsPath       string           `json:"rootfs_path,omitempty"`
 	PostgresDataMode string           `json:"postgres_data_mode"`
 	ZeroCloud        bool             `json:"zero_cloud"`
 	Kernels          []KernelArtifact `json:"kernels"`
@@ -90,16 +92,19 @@ type BuildManifest struct {
 
 // Config configures Firecracker microVM preparation and orchestration.
 type Config struct {
-	KernelDir        string
-	BuildDir         string
-	Arch             Arch
-	VCPU             int64
-	MemMiB           int64
-	GuestCID         int64
-	VsockPath        string
-	PostgresDataMode string // "persistent" or "ephemeral"
-	IsProd           bool
-	CloudLiveCalls   bool
+	KernelDir          string
+	BuildDir           string
+	RootfsPath         string
+	LocalDriveStageDir string
+	ProcMounts         string
+	Arch               Arch
+	VCPU               int64
+	MemMiB             int64
+	GuestCID           int64
+	VsockPath          string
+	PostgresDataMode   string // "persistent" or "ephemeral"
+	IsProd             bool
+	CloudLiveCalls     bool
 }
 
 // DefaultConfig returns safe local zero-cloud defaults.
@@ -236,12 +241,37 @@ func PrepareManifest(cfg Config) (BuildManifest, error) {
 		kernels = append(kernels, otherArt)
 	}
 
+	localRootfs := ""
+	if strings.TrimSpace(cfg.RootfsPath) != "" {
+		mounts := cfg.ProcMounts
+		if mounts == "" {
+			mounts = ReadHostProcMounts()
+		}
+		stageDir := strings.TrimSpace(cfg.LocalDriveStageDir)
+		if stageDir == "" {
+			stageDir = filepath.Join(cfg.BuildDir, "local-golden")
+			if IsSharedOrNetworkFSType(MountFSTypeForPath(stageDir, mounts)) {
+				stageDir = filepath.Join(os.TempDir(), "fc-compose-local-golden")
+			}
+		}
+		var stageErr error
+		localRootfs, _, stageErr = StageReadOnlyExt4Local(cfg.RootfsPath, stageDir, mounts)
+		if stageErr != nil {
+			return BuildManifest{}, stageErr
+		}
+	}
+
 	vmCfg := FirecrackerVMConfig{}
 	vmCfg.BootSource.KernelImagePath = primaryPath
 	if cfg.Arch == ArchARM64 {
 		vmCfg.BootSource.BootArgs = "console=ttyAMA0 reboot=k panic=1"
 	} else {
 		vmCfg.BootSource.BootArgs = "console=ttyS0 reboot=k panic=1 pci=off"
+	}
+	if localRootfs != "" {
+		vmCfg.Drives = []FirecrackerDrive{
+			{DriveID: "rootfs", PathOnHost: localRootfs, IsRootDevice: true, IsReadOnly: true},
+		}
 	}
 	vmCfg.MachineConfig.VCPUCount = cfg.VCPU
 	vmCfg.MachineConfig.MemSizeMiB = cfg.MemMiB
@@ -262,6 +292,7 @@ func PrepareManifest(cfg Config) (BuildManifest, error) {
 		GuestCID:         cfg.GuestCID,
 		VsockPath:        cfg.VsockPath,
 		VMConfigPath:     vmCfgPath,
+		RootfsPath:       localRootfs,
 		PostgresDataMode: cfg.PostgresDataMode,
 		ZeroCloud:        true,
 		Kernels:          kernels,

@@ -27,8 +27,8 @@ func printRuntimeSummary(w io.Writer, st fccompose.RuntimeState) {
 	if ep.KernelURL == "" {
 		ep = fccompose.DefaultEndpoints(st.LogPath)
 	}
-	fmt.Fprintf(w, "\n=== fc-compose · Zero-YAML Firecracker MicroVM Stack ===\n")
-	fmt.Fprintf(w, "State          : %s (runtime=%s arch=%s pid=%d zero_cloud=%v)\n", st.StateName, st.Runtime, st.Arch, st.PID, st.ZeroCloud)
+	fmt.Fprintf(w, "\n=== fc-compose v0.5 · Zero-YAML Firecracker MicroVM Stack ===\n")
+	fmt.Fprintf(w, "State          : %s (runtime=%s arch=%s pid=%d zero_cloud=%v halt_poll_zeroed=%v)\n", st.StateName, st.Runtime, st.Arch, st.PID, st.ZeroCloud, st.KVMHaltPollZeroed)
 	fmt.Fprintf(w, "Web App        : %s\n", ep.WebAppURL)
 	fmt.Fprintf(w, "Admin Console  : %s\n", ep.AdminConsoleURL)
 	fmt.Fprintf(w, "API            : %s (health: %s)\n", ep.APIURL, ep.APIHealthURL)
@@ -36,17 +36,16 @@ func printRuntimeSummary(w io.Writer, st fccompose.RuntimeState) {
 	fmt.Fprintf(w, "Edge Gateway   : %s\n", ep.EdgeGatewayURL)
 	fmt.Fprintf(w, "Explorer       : %s\n", ep.ExplorerURL)
 	fmt.Fprintf(w, "MicroVM Kernel : %s\n", ep.KernelURL)
-	fmt.Fprintf(w, "Postgres DSN   : %s\n", ep.PostgresDSN)
+	fmt.Fprintf(w, "Postgres DSN   : %s\n\n", ep.PostgresDSN)
+	fmt.Fprint(w, fccompose.FormatServiceEndpointMap(fccompose.BuildRuntimeEndpointRows(st)))
 	fmt.Fprintf(w, "Serial Logs    : make logs  (%s)\n", ep.LogFile)
 	fmt.Fprintf(w, "Stop Stack     : make down\n\n")
 }
 
 func printClusterSummary(w io.Writer, st fccompose.ClusterState) {
-	fmt.Fprintf(w, "\n=== fc-compose v0.4 Multi-MicroVM Cluster (%s · %s · zero_cloud=%v) ===\n", st.Runtime, st.Arch, st.ZeroCloud)
-	for _, n := range st.Nodes {
-		fmt.Fprintf(w, "  [L%d] %-16s  state=%-8s  cid=%d  pid=%-6d  healthy=%-5v  %s\n", n.Layer, n.Name, n.StateName, n.GuestCID, n.PID, n.Healthy, n.URL)
-	}
-	fmt.Fprintf(w, "\n")
+	fmt.Fprintf(w, "\n=== fc-compose v0.5 Multi-MicroVM Cluster (%s · %s · zero_cloud=%v · halt_poll_zeroed=%v) ===\n", st.Runtime, st.Arch, st.ZeroCloud, st.KVMHaltPollZeroed)
+	fmt.Fprint(w, fccompose.FormatServiceEndpointMap(fccompose.BuildClusterEndpointRows(st)))
+	fmt.Fprintf(w, "Stop Cluster   : make cluster-down\n\n")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -64,6 +63,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	kernelDir := fs.String("kernel-dir", def.KernelDir, "Directory containing Firecracker ARM64 Image / amd64 PVH ELF")
 	buildDir := fs.String("build-dir", def.BuildDir, "Build/state output directory")
+	rootfsPath := fs.String("rootfs", "", "Optional read-only .ext4 rootfs image staged onto local host disk (#19)")
 	arch := fs.String("arch", string(def.Arch), "Target architecture: arm64 or amd64")
 	vcpu := fs.Int64("vcpu", def.VCPU, "MicroVM vCPU count (1..16)")
 	memMiB := fs.Int64("mem-mib", def.MemMiB, "MicroVM RAM in MiB (128..16384)")
@@ -112,6 +112,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cfg := def
 	cfg.KernelDir = *kernelDir
 	cfg.BuildDir = *buildDir
+	cfg.RootfsPath = *rootfsPath
 	cfg.Arch = fccompose.Arch(*arch)
 	cfg.VCPU = *vcpu
 	cfg.MemMiB = *memMiB
