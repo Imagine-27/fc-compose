@@ -239,7 +239,7 @@ func TestJailEscapeReal(t *testing.T) {
 		t.Errorf("Verify must refuse a process without a seccomp filter: %v", err)
 	}
 	for file, want := range map[string]string{
-		"memory.max": strconv.Itoa((128 + jailMemOverheadMiB) << 20), "pids.max": strconv.Itoa(jailMaxPids), "cpu.max": "200000 100000",
+		"memory.high": strconv.Itoa((128 + jailMemOverheadMiB) << 20), "memory.max": strconv.Itoa((128 + jailMemOverheadMiB + jailMemBurstMiB) << 20), "pids.max": strconv.Itoa(jailMaxPids), "cpu.max": "200000 100000",
 	} {
 		if raw, err := os.ReadFile(filepath.Join(jail.cgroupDir(jn.id), file)); err != nil || strings.TrimSpace(string(raw)) != want {
 			t.Errorf("%s = %q (%v), want %q", file, strings.TrimSpace(string(raw)), err, want)

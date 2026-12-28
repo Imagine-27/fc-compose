@@ -279,6 +279,25 @@ func TestRunCIActionsJob(t *testing.T) {
 	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 13, "o/r", golden, work, token, specs, nil); code != 124 || err == nil || !strings.Contains(err.Error(), "console") {
 		t.Fatalf("console flood: code=%d err=%v", code, err)
 	}
+	// And one whose microVM the host has ended: it is not waited for without end (#22).
+	// The kernel's record is a folder here: the VMM is in it when the slot starts, and is taken out.
+	b, _ = backend("Running job: build\n")
+	b.Jail.procRoot = t.TempDir()
+	for _, dir := range []string{"self", "4242"} {
+		if err := os.Mkdir(filepath.Join(b.Jail.procRoot, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b.Jail.procRoot, "4242", "stat"), []byte("4242 (firecracker) S 1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = os.RemoveAll(filepath.Join(b.Jail.procRoot, "4242"))
+	}()
+	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 14, "o/r", golden, work, token, specs, nil); code != 125 || err == nil || !strings.Contains(err.Error(), "gone without a result") {
+		t.Fatalf("microVM gone: code=%d err=%v", code, err)
+	}
 	if _, code, err := RunCIActionsJob(context.Background(), b, 5, 11, "o/r", golden, work, " ", specs, nil); code != 2 || err == nil {
 		t.Fatalf("no JIT config: code=%d err=%v", code, err)
 	}
@@ -442,5 +461,37 @@ func TestZeroSpinSiblingProfilesValidationAndScripts(t *testing.T) {
 		if n.Name == "chain-node" && !strings.Contains(cfg.BootSource.BootArgs, "fc.idle=on-tx-automine") {
 			t.Fatalf("chain-node must enforce fc.idle=on-tx-automine: %s", cfg.BootSource.BootArgs)
 		}
+	}
+}
+
+func TestProcessGone(t *testing.T) {
+	proc := t.TempDir()
+	if processGone(proc, 7) {
+		t.Fatal("a host without a process table says a process is gone")
+	}
+	for name, stat := range map[string]string{"7": "7 (fire cracker) S 1 7", "8": "8 (firecracker) Z 1 8", "9": "9 (x"} {
+		if err := os.MkdirAll(filepath.Join(proc, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proc, name, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(proc, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for pid, want := range map[int]bool{7: false, 8: true, 9: false, 10: true} {
+		if got := processGone(proc, pid); got != want {
+			t.Errorf("process %d gone = %v, want %v", pid, got, want)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(proc, "11"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(proc, "11", "stat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if processGone(proc, 11) {
+		t.Error("a record that cannot be read counts as gone")
 	}
 }

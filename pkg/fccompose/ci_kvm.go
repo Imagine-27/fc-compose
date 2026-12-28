@@ -226,6 +226,7 @@ type runningSlotVM struct {
 	pid    int
 	log    string
 	stopFn func() error
+	seen   bool // the kernel's record showed the VMM running when it was started
 }
 
 // KVMFirecrackerSlotBackend boots real multi-microVM CI job slots on Linux /dev/kvm (#1, #2, #3).
@@ -513,6 +514,8 @@ func (b *KVMFirecrackerSlotBackend) bootSlot(ctx context.Context, plan CISlotPla
 				pid:    pid,
 				log:    logPath,
 				stopFn: stopFn,
+				// Only a process the kernel has shown us can later be said to be gone.
+				seen: pid > 1 && !processGone(b.Jail.proc(), pid),
 			})
 			b.mu.Unlock()
 		}
@@ -959,6 +962,11 @@ func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, j
 		case exitCode >= 0:
 		case ctxErr != nil:
 			return stop(124, ctxErr)
+		case backend.vmmGone(slot, runnerNode.Name):
+			// What it wrote last may have arrived after the read above.
+			if exitCode = con.read(); exitCode < 0 {
+				return stop(125, errors.New("fccompose: the job's microVM is gone without a result; the host ends one that takes more memory than its limit"))
+			}
 		case con.size > maxConsole:
 			return stop(124, fmt.Errorf("fccompose: the job wrote more than %d bytes to its console", maxConsole))
 		case jitConfig != "" && backend.JobWait > 0 && !con.jobStarted && time.Since(t0) > backend.JobWait:
@@ -983,6 +991,33 @@ func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, j
 		TornDown:     downErr == nil,
 		SiblingReady: readyMS,
 	}, exitCode, nil
+}
+
+// vmmGone reports that the VMM of a node of the slot no longer runs. Without this a job whose
+// microVM the host killed, for memory or anything else, was waited for without end (#22).
+func (b *KVMFirecrackerSlotBackend) vmmGone(slot int64, name string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, vm := range b.activeVMs[slot] {
+		if vm.node.Name == name && vm.seen {
+			return processGone(b.Jail.proc(), vm.pid)
+		}
+	}
+	return false
+}
+
+// processGone reads the kernel's record of a process: true if there is none, or if the process
+// is dead and only waits to be collected. A host without that record says nothing.
+func processGone(proc string, pid int) bool {
+	if _, err := os.Stat(filepath.Join(proc, "self")); err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	at := bytes.LastIndexByte(raw, ')')
+	return at >= 0 && at+2 < len(raw) && raw[at+2] == 'Z'
 }
 
 // kernelStamp is how a kernel message on the console starts.

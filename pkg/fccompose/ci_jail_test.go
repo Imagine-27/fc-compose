@@ -263,7 +263,7 @@ func TestJailedSlotBoot(t *testing.T) {
 	args := strings.Join(r.args["s04-11"], " ")
 	for _, want := range []string{
 		"--uid 500004 --gid 500004", "--new-pid-ns", "--cgroup-version 2 --parent-cgroup fc-slots",
-		fmt.Sprintf("memory.max=%d", int64(2048+jailMemOverheadMiB)<<20), "pids.max=128", "cpu.max=300000 100000",
+		fmt.Sprintf("memory.high=%d", int64(2048+jailMemOverheadMiB)<<20), fmt.Sprintf("memory.max=%d", int64(2048+jailMemOverheadMiB+jailMemBurstMiB)<<20), "pids.max=128", "cpu.max=300000 100000",
 		"fsize=1048576", "-- --no-api --config-file /vm.json",
 	} {
 		if !strings.Contains(args, want) {
