@@ -28,6 +28,7 @@ Boots the built-in topology under `/dev/kvm` on every pull request, once without
 
 ## History
 
+- 2026-12-29: two architecture pictures and corrections of the documents (`#25`, `#26`); no code changed, nothing measured again.
 - 2026-12-27: `v0.5.0` zero-spin KVM `halt_poll_ns=0` + local `.ext4` drive staging (`#19`), full `Firecracker MicroVM Service-to-Endpoint Map` + static-pattern `make fc-*-tail` targets (`#20`), zero-spin sibling service profiles & launchers (`#21`), `CLOUDS.md` + `docs/ARCHITECTURE.md`.
 - 2026-12-26: a minute before `-timeout` the guest interrupts GitHub's runner, so GitHub hears at once that the job is over; either way the exit code is 124.
 - 2026-12-23: `-actions-runner`, `-timeout`, `-job-wait`, `-deny-tcp`; microVMs up to 16 vCPUs and 16 GiB (`#9`).

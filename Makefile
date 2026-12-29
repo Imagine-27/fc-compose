@@ -6,10 +6,17 @@ TAIL_FOLLOW ?= -f
 FC_TAIL_SERVICES := kernel microvm-kernel postgres chain-node migrate api worker notary explorer web-app admin-console edge-gateway runner gh-runner postgres16 valkey8 anvil sqs queue
 FC_TAIL_TARGETS  := $(patsubst %,fc-%-tail,$(FC_TAIL_SERVICES))
 
-.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover ci-fleet ci-smoke kani fc-logs-tail fc-all-tail $(FC_TAIL_TARGETS)
+.PHONY: build test init plan prepare up down status logs smoke cluster-up cluster-down cluster-status ci-plan ci-cfn ci-cutover ci-fleet ci-smoke kani fc-logs-tail fc-all-tail architecture-pictures $(FC_TAIL_TARGETS)
 
 build: ## Build fc-compose binary
 	@go build -o fc-compose ./cmd/fc-compose
+
+architecture-pictures: ## Put the typed labels (<name>.typ) on the drawings (<name>-base.jpg) of docs/architecture/diagrams (needs typst, and sips of macOS)
+	@command -v typst >/dev/null 2>&1 || { echo >&2 "typst is not installed: brew install typst"; exit 1; }
+	@set -e; for b in docs/architecture/diagrams/*-base.jpg; do n="$${b%-base.jpg}"; \
+		typst compile --ppi 72 "$$n.typ" "$$n.tmp.png"; \
+		sips -s format jpeg -s formatOptions 85 "$$n.tmp.png" --out "$$n.jpg" >/dev/null; rm "$$n.tmp.png"; \
+		echo "--> $$n.jpg"; done
 
 test: ## Run Go + Rust tests (zero external dependencies)
 	@go vet ./...
