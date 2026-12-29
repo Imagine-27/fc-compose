@@ -4,6 +4,10 @@
 
 For per-provider cloud and bare-metal `/dev/kvm` test receipts, see **[CLOUDS.md](../CLOUDS.md)**.
 
+![One job in its own slot: a runner microVM and its service microVMs, each in a jail, behind one wall](architecture/diagrams/fc-compose-one-job-one-slot.jpg)
+
+The large wall is one slot, and each fence inside it is a jail around one microVM. The engine starts the microVMs layer by layer and checks each jail. Only then does the runner's token go in, over vsock and in memory. Inside the slot the microVMs may talk to each other. The road out goes to the internet. The roads to other slots, to the cloud's metadata address and to the host's own services are closed by firewall rules. Every microVM reads a golden image that it cannot change and writes to a scratch drive of its own, which is wiped after the job.
+
 ---
 
 ## 1. Zero-Spin KVM Halt-Poll, Local `.ext4` Staging & Sibling Idle Discipline (`34x` Idle CPU Reduction)
@@ -31,6 +35,10 @@ Running 10–64 concurrent Firecracker microVMs per host exposes three classic C
 
 ## 2. Full Service-to-Endpoint Map & Live `make fc-*-tail` Observability (`#20`)
 
+![Eleven microVMs on five layers, from the kernel at the front to the web app at the back](architecture/diagrams/fc-compose-local-stack-layers.jpg)
+
+The front platform is layer 0 and starts first. A layer starts only when the layer before it is healthy; the small gates stand for that check. `migrate` runs once, after `postgres`. `api`, `worker` and `notary` need `migrate`; `explorer` needs `chain-node`, a link that the picture does not draw. The three services at the back need `api`. Teardown goes the other way. The bright pipes are the logs, and `make fc-all-tail` shows them together.
+
 `fc-compose up`, `status`, `cluster-up`, and `cluster-status` emit an aligned **`Firecracker MicroVM Service-to-Endpoint Map`** linking every topological layer (`L0..L4`), host URL, deterministic guest `172.16.0.<10+id>:<port>` endpoint, `virtio-vsock` Guest CID, health probe state, and live per-service `Makefile` log target:
 
 ```text
@@ -40,6 +48,12 @@ Firecracker MicroVM Service-to-Endpoint Map:
   [L1] chain-node       http://127.0.0.1:8545/                                   -> 172.16.0.12:8545       cid=5    state=running   healthy=true   make fc-chain-node-tail
   [L2] migrate          (one-shot SQL migrations)                                -> 172.16.0.13 (internal) cid=6    state=running   healthy=true   make fc-migrate-tail
   [L3] api              http://127.0.0.1:3937/                                   -> 172.16.0.14:3937       cid=7    state=running   healthy=true   make fc-api-tail
+  [L3] worker           (background job worker)                                  -> 172.16.0.15 (internal) cid=8    state=running   healthy=true   make fc-worker-tail
+  [L3] notary           http://127.0.0.1:8090/                                   -> 172.16.0.16:8090       cid=9    state=running   healthy=true   make fc-notary-tail
+  [L3] explorer         http://127.0.0.1:5100/                                   -> 172.16.0.17:5100       cid=10   state=running   healthy=true   make fc-explorer-tail
+  [L4] web-app          http://127.0.0.1:8080/                                   -> 172.16.0.18:8080       cid=11   state=running   healthy=true   make fc-web-app-tail
+  [L4] admin-console    http://127.0.0.1:8081/                                   -> 172.16.0.19:8081       cid=12   state=running   healthy=true   make fc-admin-console-tail
+  [L4] edge-gateway     http://127.0.0.1:8085/                                   -> 172.16.0.20:8085       cid=13   state=running   healthy=true   make fc-edge-gateway-tail
 Tail Service   : make fc-<svc>-tail  (all: make fc-all-tail | serial: make fc-logs-tail)
 ```
 
@@ -57,8 +71,8 @@ Build Once (mkfs.ext4 -d rootfs/)
    ▼
 Content-Addressed Artifact (<name>-<sha256>.ext4 + SHA256SUMS + Ed25519 Release Signature)
    │
-   ├──► S3 / S3-Compatible Object Storage (AWS S3, Cloudflare R2, GCS, MinIO)
-   └──► GitHub Releases (immutable versioned golden bundles)
+   ├──► Object storage (planned)
+   └──► GitHub Releases (planned: immutable versioned golden bundles)
            │
            ▼
 Host NVMe Read-Only Cache (/var/lib/fc-cloud/golden/<name>.ext4, IsReadOnly: true, 0444)
@@ -73,6 +87,8 @@ Host NVMe Read-Only Cache (/var/lib/fc-cloud/golden/<name>.ext4, IsReadOnly: tru
 ---
 
 ## 4. Three Front Doors → One Proved `fc-plan.json` Config IR (Zero New YAML DSL)
+
+Planned. No code reads or writes `fc-plan.json` yet, and there is no `from-cdk` or `from-compose`.
 
 Developers never learn or maintain a proprietary YAML dialect. Three ergonomic front doors compile into one deterministic, formally verified `fc-plan.json` intermediate representation (IR) checked by the Gospel + AWS Kani DAG and isolation predicates (`ValidateTopology`, `SlotSubnetDisjoint`, `SlotGuestCid`, `VmConfigValid`):
 
@@ -112,7 +128,7 @@ Because `fc-compose` depends only on the Linux kernel's `/dev/kvm`, `iproute2`/`
 
 ## 6. Unified Workflow: `fc-compose` (Apache-2.0 OSS CLI) → `fc-cloud` (Hosted & BYO-Metal Platform)
 
-`fc-compose` and `fc-cloud` share the exact same `fc-plan.json` Config IR, golden `.ext4` rootfs format, and `virtio-vsock` execution protocol:
+`fc-compose` and `fc-cloud` share the same golden `.ext4` rootfs format and `virtio-vsock` execution protocol. A shared `fc-plan.json` Config IR is planned:
 
 | Stage | Tooling | Execution Environment | Developer Experience |
 |---|---|---|---|
