@@ -104,6 +104,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ciTimeout := fs.Duration("timeout", 0, "Stop the ci-exec job and tear the slot down after this long, e.g. 6h (0 = no limit)")
 	ciJobWait := fs.Duration("job-wait", 0, "With -actions-runner: stop when GitHub has given the runner no job after this long (0 = wait)")
 	ciCacheDrive := fs.String("cache-drive", "", "Host block device or file attached read-write to the ci-exec runner as a dependency cache (guest: /run/cache)")
+	ciLangDrive := fs.String("lang-drive", "", "Plain ext4 attached read-write as the language tool cache when -cache-drive is empty (guest: /run/cache)")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -306,9 +307,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 				kvmBackend.ExportDir = *ciExportDir
 				kvmBackend.ScratchSizeMiB = *ciScratchMiB
 				kvmBackend.CacheDrivePath = *ciCacheDrive
+				kvmBackend.LangDrivePath = *ciLangDrive
 				kvmBackend.Jail = fccompose.SlotJail{JailerBin: *ciJailerBin, UID: *ciJailUID}
 				kvmBackend.JobWait = *ciJobWait
-				kvmBackend.DenyTCPPorts, err =fccompose.ParsePorts(*ciDenyTCP)
+				kvmBackend.DenyTCPPorts, err = fccompose.ParsePorts(*ciDenyTCP)
 				// A signal or the time limit ends the job and still tears the slot down.
 				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 				defer stop()

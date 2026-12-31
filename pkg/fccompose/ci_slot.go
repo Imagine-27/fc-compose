@@ -77,6 +77,9 @@ type CISlotNode struct {
 	// CacheDrivePath, on the runner only, is a host block device or file attached read-write as
 	// a third drive; the guest mounts it at /run/cache and sets FC_CACHE_DIR for the job.
 	CacheDrivePath string `json:"cache_drive_path,omitempty"`
+	// LangDrivePath, on the runner only, is a plain ext4 the guest mounts at /run/cache
+	// when CacheDrivePath is empty. Language tool caches live on that mount.
+	LangDrivePath string `json:"lang_drive_path,omitempty"`
 	// RunnerDrivePath, on the runner only, is an ext4 image of GitHub's Actions runner attached
 	// read-only as the last drive; the guest mounts it at /run/actions-runner.
 	RunnerDrivePath string `json:"runner_drive_path,omitempty"`
@@ -393,6 +396,10 @@ func WriteSlotVMConfigs(plan CISlotPlan, kernelPath string, vcpu int64, memMiB i
 		}
 		if n.IsRunner && n.CacheDrivePath != "" {
 			cfg.Drives = append(cfg.Drives, FirecrackerDrive{DriveID: "cache", PathOnHost: n.CacheDrivePath, IsRootDevice: false, IsReadOnly: false})
+		} else if n.IsRunner && n.LangDrivePath != "" {
+			// The guest already mounts the third drive at /run/cache. The language
+			// disk takes that slot only when the other cache drive is not attached.
+			cfg.Drives = append(cfg.Drives, FirecrackerDrive{DriveID: "lang", PathOnHost: n.LangDrivePath, IsRootDevice: false, IsReadOnly: false})
 		}
 		if n.IsRunner && n.RunnerDrivePath != "" {
 			// Drives appear in the guest in this order: vda, vdb, vdc and so on.

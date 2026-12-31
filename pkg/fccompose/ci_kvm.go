@@ -239,6 +239,9 @@ type KVMFirecrackerSlotBackend struct {
 	ExportDir      string
 	// CacheDrivePath is attached read-write to the runner as a third drive (guest: /run/cache).
 	CacheDrivePath string
+	// LangDrivePath is a plain language-cache disk. It is attached as that same third
+	// drive when CacheDrivePath is empty.
+	LangDrivePath string
 	// RunnerDrivePath is an ext4 image of GitHub's Actions runner, attached read-only for
 	// RunCIActionsJob (guest: /run/actions-runner).
 	RunnerDrivePath string
@@ -871,6 +874,7 @@ func runSlotJob(ctx context.Context, backend *KVMFirecrackerSlotBackend, slot, j
 	for i, n := range plan.Nodes {
 		if n.IsRunner {
 			plan.Nodes[i].CacheDrivePath = strings.TrimSpace(backend.CacheDrivePath)
+			plan.Nodes[i].LangDrivePath = strings.TrimSpace(backend.LangDrivePath)
 			plan.Nodes[i].RunnerDrivePath = strings.TrimSpace(backend.RunnerDrivePath)
 			runnerNode = plan.Nodes[i]
 			break

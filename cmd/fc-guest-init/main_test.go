@@ -19,6 +19,33 @@ import (
 
 // The guest init is built into every golden image. If it imported the host engine, any change
 // to the engine would change every image's SHA-256, as the jailer work did on 2026-12-23.
+func TestWithToolCacheReplacesTheScratchDefault(t *testing.T) {
+	base := []string{"GOCACHE=/scratch/gocache", "GOMODCACHE=/scratch/go/pkg/mod", "HOME=/scratch/home", "PATH=/usr/bin"}
+	if got := withToolCache(base, ""); len(got) != len(base) || got[0] != base[0] {
+		t.Fatalf("an empty dir must leave the environment alone: %v", got)
+	}
+	got := withToolCache(base, "/run/cache")
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{
+		"GOCACHE=/run/cache/go/build",
+		"GOMODCACHE=/run/cache/go/mod",
+		"CARGO_HOME=/run/cache/cargo",
+		"RUSTUP_HOME=/run/cache/rustup",
+		"NPM_CONFIG_CACHE=/run/cache/npm",
+		"PIP_CACHE_DIR=/run/cache/pip",
+		"OPAMROOT=/run/cache/opam",
+		"CCACHE_DIR=/run/cache/ccache",
+		"HOME=/scratch/home",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %s in:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "GOCACHE=/scratch") || strings.Contains(joined, "GOMODCACHE=/scratch") {
+		t.Fatalf("the scratch default remained:\n%s", joined)
+	}
+}
+
 func TestGuestInitImportsOnlyTheWireFormat(t *testing.T) {
 	const module = "github.com/Imagine-27/fc-compose/"
 	for dir, allowed := range map[string]string{".": module + "pkg/guestwire", "../../pkg/guestwire": ""} {

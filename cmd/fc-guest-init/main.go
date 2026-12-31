@@ -81,13 +81,90 @@ func namedSiblingEnv(named []namedSibling) []string {
 // cacheMountDir is where the guest mounts the tenant's dependency cache drive.
 const cacheMountDir = "/run/cache"
 
-// cacheEnv points the job at the cache drive when one is mounted there.
-func cacheEnv(dir string) []string {
+// mountedCacheDir reports dir when it is a mount, and "" when it is not.
+func mountedCacheDir(dir string) string {
 	raw, err := os.ReadFile("/proc/mounts")
 	if err != nil || !strings.Contains(string(raw), " "+dir+" ") {
+		return ""
+	}
+	return dir
+}
+
+// cacheEnv points the job at the cache drive when one is mounted there.
+func cacheEnv(dir string) []string {
+	if mountedCacheDir(dir) == "" {
 		return nil
 	}
 	return []string{"FC_CACHE_DIR=" + dir}
+}
+
+// toolCacheVars are the language tool caches on dir. The same directories are
+// created on the drive before the job starts.
+func toolCacheVars(dir string) [][2]string {
+	return [][2]string{
+		{"CARGO_HOME", dir + "/cargo"},
+		{"CCACHE_DIR", dir + "/ccache"},
+		{"GOCACHE", dir + "/go/build"},
+		{"GOMODCACHE", dir + "/go/mod"},
+		{"NPM_CONFIG_CACHE", dir + "/npm"},
+		{"OPAMROOT", dir + "/opam"},
+		{"PIP_CACHE_DIR", dir + "/pip"},
+		{"RUSTUP_HOME", dir + "/rustup"},
+	}
+}
+
+// withToolCache points Go, Rust, Node, Python, opam and ccache at dir.
+// An empty dir leaves the environment alone. A variable already set, including
+// the scratch default, is replaced: the process keeps the first value.
+func withToolCache(env []string, dir string) []string {
+	if dir == "" {
+		return env
+	}
+	set := map[string]string{}
+	for _, kv := range toolCacheVars(dir) {
+		set[kv[0]] = kv[1]
+	}
+	out := make([]string, 0, len(env)+len(set))
+	seen := map[string]bool{}
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			out = append(out, kv)
+			continue
+		}
+		if v, repl := set[key]; repl {
+			if !seen[key] {
+				out = append(out, key+"="+v)
+				seen[key] = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range toolCacheVars(dir) {
+		if !seen[kv[0]] {
+			out = append(out, kv[0]+"="+kv[1])
+		}
+	}
+	return out
+}
+
+// prepareToolCache creates the language tool cache directories on a mounted drive.
+func prepareToolCache(dir string) {
+	for _, kv := range toolCacheVars(dir) {
+		_ = os.MkdirAll(kv[1], 0o777)
+	}
+}
+
+// jobEnv adds the cache drive to env when it is mounted, and points the tools at it.
+func jobEnv(env []string) []string {
+	dir := mountedCacheDir(cacheMountDir)
+	if dir == "" {
+		return env
+	}
+	prepareToolCache(dir)
+	env = append(env, "FC_CACHE_DIR="+dir)
+	return withToolCache(env, dir)
 }
 
 // runnerMountDir is where the guest mounts the drive holding GitHub's Actions runner.
@@ -613,7 +690,7 @@ func executeEphemeralCommand(cfg guestConfig, payload guestwire.JITRunnerPayload
 		"RUNNER_TEMP=/scratch/tmp",
 	)
 	cmd.Env = append(cmd.Env, namedSiblingEnv(cfg.Named)...)
-	cmd.Env = append(cmd.Env, cacheEnv(cacheMountDir)...)
+	cmd.Env = jobEnv(cmd.Env)
 	exitCode := 0
 	if err := cmd.Run(); err != nil {
 		exitCode = 1
@@ -646,7 +723,7 @@ func executeEphemeralActionsRunner(cfg guestConfig, payload guestwire.JITRunnerP
 	// The runner passes its environment on to every step of the job.
 	cmd.Env = append(guestIsolatedEnv(cfg.Slot), "ACTIONS_RUNNER_RETURN_JOB_RESULT_FOR_HOSTED=1")
 	cmd.Env = append(cmd.Env, namedSiblingEnv(cfg.Named)...)
-	cmd.Env = append(cmd.Env, cacheEnv(cacheMountDir)...)
+	cmd.Env = jobEnv(cmd.Env)
 	fmt.Printf("FC_RUNNER_EXEC_START slot=%d job=%d runner=%s\n", cfg.Slot, payload.JobID, payload.RunnerName)
 	rawUptime, _ := os.ReadFile("/proc/uptime")
 	stopped, err := runUntil(cmd, stopIn(payload.StopAfterSec, guestUptimeMillis(string(rawUptime))))

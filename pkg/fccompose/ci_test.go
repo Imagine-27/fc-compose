@@ -107,6 +107,51 @@ func TestFormalCICapSlotAndDrainPredicates(t *testing.T) {
 	}
 }
 
+func TestLangDriveTakesTheThirdSlot(t *testing.T) {
+	tmp := t.TempDir()
+	plan, err := BuildCISlotPlan(3, 42, 7, "Imagine-27/fc-compose", []string{"self-hosted"}, filepath.Join(tmp, "golden"), filepath.Join(tmp, "work"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner *CISlotNode
+	for i := range plan.Nodes {
+		if plan.Nodes[i].IsRunner {
+			runner = &plan.Nodes[i]
+		}
+	}
+	if runner == nil {
+		t.Fatal("plan has no runner")
+	}
+	runner.LangDrivePath = filepath.Join(tmp, "lang.ext4")
+	if err := WriteSlotVMConfigs(plan, "/vmlinux", 2, 1024); err != nil {
+		t.Fatal(err)
+	}
+	read := func() FirecrackerSlotVMConfig {
+		t.Helper()
+		raw, err := os.ReadFile(runner.VMConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg FirecrackerSlotVMConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	cfg := read()
+	if len(cfg.Drives) != 3 || cfg.Drives[2].DriveID != "lang" || cfg.Drives[2].PathOnHost != runner.LangDrivePath || cfg.Drives[2].IsReadOnly {
+		t.Fatalf("language disk must be the third drive: %+v", cfg.Drives)
+	}
+	runner.CacheDrivePath = filepath.Join(tmp, "cache.img")
+	if err := WriteSlotVMConfigs(plan, "/vmlinux", 2, 1024); err != nil {
+		t.Fatal(err)
+	}
+	cfg = read()
+	if len(cfg.Drives) != 3 || cfg.Drives[2].DriveID != "cache" || cfg.Drives[2].PathOnHost != runner.CacheDrivePath {
+		t.Fatalf("the other cache drive keeps the third slot: %+v", cfg.Drives)
+	}
+}
+
 func TestCISlotPlanVMConfigsAndAllocator(t *testing.T) {
 	tmp := t.TempDir()
 	golden := filepath.Join(tmp, "golden")
